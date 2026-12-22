@@ -318,10 +318,15 @@ static void test_tx_relink(enum tx_pause stage) {
     fail_flush = false;
     assert(write(data[1], record, n) == (ssize_t)n);
     while (tx_waits < 2) usleep(100);
+    g_rx_probe = PROBE_ARMING;
     assert(calls == old_writes && set_link_ready(true) == 0 && g_link_ready);
-    n = append_bpf(record, 63, 2);
     assert(write(data[1], record, n) == (ssize_t)n);
     while (tx_waits < 3) usleep(100);
+    assert(calls == old_writes);
+    g_rx_probe = PROBE_OFF;
+    n = append_bpf(record, 63, 2);
+    assert(write(data[1], record, n) == (ssize_t)n);
+    while (tx_waits < 4) usleep(100);
     assert(calls == old_writes + 1 && sizes[old_writes] == 71 && writes[old_writes][8] == 2);
     g_session_active = g_link_ready = false;
     close(stop[1]);
@@ -566,6 +571,12 @@ static void run_mock_rx(enum rx_case scenario, unsigned submitted, unsigned canc
     }
     assert((pending != NULL) == (scenario == RX_NO_CALLBACK));
     assert(!g_rx_busy);
+    unsigned outstanding = 0;
+    for (unsigned i = 0; i < mock_rx.submits; i++)
+        if (mock_rx.requests[i].callback) outstanding++;
+    assert(g_rx_outstanding == outstanding);
+    // One completion triggered recovery before the remaining callbacks were lost.
+    assert(outstanding == (scenario == RX_NO_CALLBACK ? USB_RX_DEPTH - 1 : 0));
     if (scenario == RX_STOP_CLEAR) {
         assert(!g_running);
         g_running = true;
@@ -591,7 +602,10 @@ static void test_rx_recovery(int reader) {
     run_mock_rx(RX_RECOVER, 2 * depth + 1, 2 * depth - 2);
     assert(mock_rx.checks == 1 && !mock_rx.clears);
     assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == depth);
+    uint64_t samples = g_rx_timing.samples;
     run_mock_rx(RX_SUBMIT_STALL, 2 * depth + 1, 2 * depth - 1);
+    // Failed refill does not count. The first successful refill after recovery does.
+    assert(g_rx_timing.samples == samples + 1);
     assert(mock_rx.checks == 2 && mock_rx.clears == 1);
     assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == 0);
     assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == depth);
@@ -637,6 +651,45 @@ static void test_rx_recovery(int reader) {
     assert(g_rx_usb_error == errors + 10);
 }
 
+static void test_rx_probe(int reader) {
+    unsigned depth = USB_RX_DEPTH;
+    uint64_t packets = g_rx_stats.packets, writes_before = g_rx_stats.writes, faults = g_rx_usb_error;
+    uint8_t data[24] = {0};
+    put_le32(data + 20, (16 << 16) | 1);
+    g_rx_probe = PROBE_IDLE;
+    assert(forward_rx_packets(data, 0, 0, 1) == 0);
+    assert(g_rx_probe == PROBE_IDLE);
+    uint64_t since = 1;
+    const uint32_t bad[] = {0, 0x80100000, 0x20100000, 15 << 16};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        put_le32(data + 16, bad[i]);
+        g_rx_probe = PROBE_IDLE;
+        for (unsigned j = 0; j <= 10; j++) {
+            assert(forward_rx_packets(data, sizeof(data), 0, 1) == 0 && g_rx_probe == PROBE_INVALID);
+            assert(probe_decision(g_rx_probe, 1 + j * 1000000000ULL, &since) ==
+                   (j == 10 ? PROBE_RETRY : PROBE_WAIT));
+        }
+    }
+    put_le32(data + 16, 16 << 16);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == 0 && g_rx_probe == PROBE_VALID);
+    g_rx_probe = PROBE_IDLE;
+    put_le32(data + 16, 17 << 16);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) < 0 && g_rx_probe == PROBE_IDLE);
+    // Exercise the real RX worker, including quiet cancellation and a
+    // fault that would normally qualify for an in-session pipe recovery.
+    g_rx_probe = PROBE_ARMING;
+    run_mock_rx(RX_QUIET_EXIT, depth, depth);
+    assert(g_rx_probe == PROBE_IDLE);
+    g_rx_probe = PROBE_ARMING;
+    run_mock_rx(RX_OUT_OF_ORDER_FAULT, depth, depth - 1);
+    assert(!mock_rx.checks && g_rx_usb_error == faults + 1 && g_rx_probe == PROBE_IDLE);
+    g_rx_probe = PROBE_ARMING;
+    run_mock_rx(RX_REORDER, depth + 5, depth);
+    assert(g_rx_probe == PROBE_VALID && g_rx_stats.packets == packets && g_rx_stats.writes == writes_before);
+    assert(read(reader, data, sizeof(data)) < 0 && errno == EAGAIN);
+    g_rx_probe = PROBE_OFF;
+}
+
 static void test_rx(void) {
     const unsigned depth = USB_RX_DEPTH;
     int sockets[2];
@@ -651,35 +704,35 @@ static void test_rx(void) {
     put_le32(data + 56, 22 << 16);
     put_le32(data + 60, 0x80000000);
     put_le32(data + 64, (48 << 16) | 4);
-    assert(forward_rx_packets(data, sizeof(data), 0) == 0);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == 0);
     assert(read(sockets[1], frame, sizeof(frame)) == 16 && frame[0] == 0x11);
     assert(read(sockets[1], frame, sizeof(frame)) == 20 && frame[0] == 0x22);
     assert(g_rx_stats.packets == 2 && g_rx_stats.writes == 2);
     put_le32(data + 48, (18 << 16) | 0x20000000);
     put_le32(data + 56, (22 << 16) | 0x80000000);
-    assert(forward_rx_packets(data, sizeof(data), 0) == 0);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == 0);
     assert(read(sockets[1], frame, sizeof(frame)) < 0 && errno == EAGAIN);
     assert(g_rx_stats.packets == 2 && g_rx_stats.errors == 2);
     assert(g_rx_crc == 1 && g_rx_dropped == 1 && g_rx_bad_length == 0);
     put_le32(data + 48, 60 << 16); // Packet overlaps its metadata table.
-    assert(forward_rx_packets(data, sizeof(data), 0) == -1);
-    assert(forward_rx_packets(data, 0, 0) == 0 && g_rx_stats.packets == 2 && g_rx_stats.errors == 2); // USB ZLP.
-    assert(forward_rx_packets(data, 3, 0) == -1);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == -1);
+    assert(forward_rx_packets(data, 0, 0, 1) == 0 && g_rx_stats.packets == 2 && g_rx_stats.errors == 2); // USB ZLP.
+    assert(forward_rx_packets(data, 3, 0, 1) == -1);
     put_le32(data + 64, (64 << 16) | 4); // Metadata exceeds input.
-    assert(forward_rx_packets(data, sizeof(data), 0) == -1);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == -1);
     put_le32(data + 48, 18 << 16);
     put_le32(data + 64, (48 << 16) | 4);
     put_le32(data + 56, 32 << 16); // Valid first frame, then overlap.
-    assert(forward_rx_packets(data, sizeof(data), 0) == -1 && g_rx_stats.packets == 3);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == -1 && g_rx_stats.packets == 3);
     assert(read(sockets[1], frame, sizeof(frame)) == 16 && frame[0] == 0x11);
     put_le32(data + 48, 15 << 16);
     put_le32(data + 56, 0);
-    assert(forward_rx_packets(data, sizeof(data), 0) == 0 && g_rx_bad_length == 1 && g_rx_stats.errors == 3);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == 0 && g_rx_bad_length == 1 && g_rx_stats.errors == 3);
     put_le32(data + 48, 18 << 16);
     assert(fcntl(sockets[0], F_SETFL, O_NONBLOCK) == 0);
     while (write(sockets[0], data, 16) == 16) {}
     assert(errno == EAGAIN || errno == ENOBUFS);
-    assert(forward_rx_packets(data, sizeof(data), 0) == 0 && g_rx_bpf_busy == 1 && g_rx_stats.errors == 4);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == 0 && g_rx_bpf_busy == 1 && g_rx_stats.errors == 4);
     int saved_stderr = dup(STDERR_FILENO);
     int null = open("/dev/null", O_WRONLY);
     assert(saved_stderr >= 0 && null >= 0);
@@ -703,23 +756,33 @@ static void test_rx(void) {
     g_bpf_fd = sockets[0];
     run_mock_rx(RX_DISCONNECT, depth, depth - 1);
     assert(read(sockets[1], frame, sizeof(frame)) < 0 && errno == EAGAIN);
+    uint64_t full = g_clean_rx[depth - 1][0], delayed = g_clean_rx[depth - 2][0];
     run_mock_rx(RX_REORDER, depth + 5, depth);
+    // Two callbacks arrive before any refill. Timeout and ZLP are not data.
+    assert(g_clean_rx[depth - 1][0] == full + 2 && g_clean_rx[depth - 2][0] == delayed + 1);
     assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == 0);
     assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == 1);
     assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == 4);
     assert(g_rx_stats.packets == 6 && g_rx_stats.errors == 10);
+    uint64_t samples = g_rx_timing.samples;
     run_mock_rx(RX_QUIET_EXIT, depth, depth);
+    assert(g_rx_timing.samples == samples);
     run_mock_rx(RX_RELINK, 2 * depth + 1, 2 * depth);
     assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == depth);
     assert(read(sockets[1], frame, sizeof(frame)) < 0 && errno == EAGAIN);
     assert(g_rx_stats.packets == 7 && g_rx_stats.errors == 10);
     alarm(5);
+    uint64_t before[USB_RX_DEPTH];
+    for (unsigned i = 0; i < depth; i++) before[i] = g_clean_rx[i][0];
     run_mock_rx(RX_WRAP, 4 * depth, depth);
+    // Three reverse bursts visit every callback depth once per burst.
+    for (unsigned i = 0; i < depth; i++) assert(g_clean_rx[i][0] == before[i] + 3);
     alarm(0);
     for (unsigned i = 0; i < 3 * depth; i++)
         assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == i);
     assert(read(sockets[1], frame, sizeof(frame)) < 0 && errno == EAGAIN);
     test_rx_recovery(sockets[1]);
+    test_rx_probe(sockets[1]);
     // An attempted recovery that cannot drain must terminate without slot reuse.
     uint64_t failures = g_rx_usb_error, errors = g_rx_stats.errors;
     run_mock_rx(RX_NO_CALLBACK, depth, 0);
@@ -809,13 +872,13 @@ static void test_rx_batch(void) {
     size_t first = append_bpf(expected, 17, 0x11);
     size_t total = first + append_bpf(expected + first, 19, 0x22);
     size_t packets = g_rx_stats.packets, writes_before = g_rx_stats.writes;
-    assert(forward_rx_packets(data, sizeof(data), 0) == 0);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == 0);
     assert(injections == 1 && injected_size[0] == total && !memcmp(expected, injected[0], total));
     assert(g_rx_stats.packets == packets + 2 && g_rx_stats.writes == writes_before + 1);
 
     injections = 0;
     put_le32(data + 56, 32 << 16);
-    assert(forward_rx_packets(data, sizeof(data), 0) == -1);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == -1);
     assert(injections == 1 && injected_size[0] == first && !memcmp(expected, injected[0], first));
     put_le32(data + 56, 21 << 16);
 
@@ -827,7 +890,7 @@ static void test_rx_batch(void) {
         injections = 0;
         write_fault = faults[i];
         bool fatal = write_fault != EAGAIN && write_fault != ENOBUFS;
-        assert(forward_rx_packets(data, sizeof(data), 0) == (fatal ? -1 : 0));
+        assert(forward_rx_packets(data, sizeof(data), 0, 1) == (fatal ? -1 : 0));
         assert(g_bpf_batch_failed == fatal && injections == 1 && g_rx_stats.packets == packets);
         assert(g_rx_stats.writes == writes_before + 1 && g_rx_bpf_busy == busy + (fatal ? 0 : 2));
         assert(g_rx_bpf_error == errors + (fatal ? 2 : 0));
@@ -844,7 +907,7 @@ static void test_rx_batch(void) {
     put_le32(large + TABLE + COUNT * 4, ((uint32_t)TABLE << 16) | COUNT);
     injections = 0;
     write_fault = 0;
-    assert(forward_rx_packets(large, sizeof(large), 0) == 0 && injections == 2);
+    assert(forward_rx_packets(large, sizeof(large), 0, 1) == 0 && injections == 2);
     assert(injected_size[0] == 15200 && injected_size[1] == 3040);
     for (int i = 0; i < COUNT; i++) {
         const uint8_t *frame;
@@ -854,12 +917,12 @@ static void test_rx_batch(void) {
     }
     injections = 0;
     write_fault = SHORT_WRITE;
-    assert(forward_rx_packets(large, sizeof(large), 0) == -1 && injections == 1 && g_bpf_batch_failed);
+    assert(forward_rx_packets(large, sizeof(large), 0, 1) == -1 && injections == 1 && g_bpf_batch_failed);
     g_bpf_batch = g_bpf_batch_failed = false;
     injections = 0;
     write_fault = EINTR;
     put_le32(data + 56, 0);
-    assert(forward_rx_packets(data, sizeof(data), 0) == 0 && injections == 2);
+    assert(forward_rx_packets(data, sizeof(data), 0, 1) == 0 && injections == 2);
     assert(injected_size[1] == 17 && !memcmp(injected[1], data + 2, 17));
     write_fault = 0;
     g_bpf_fd = -1;
@@ -889,16 +952,19 @@ static void test_rx_padding(void) {
 static void test_rx_diagnostics(void) {
     // Use the same callback clock for out-of-order completions. Aborts and
     // empty USB transfers do not become the previous data callback.
-    struct rx_slot slots[2] = {0};
+    struct rx_slot slots[4] = {0};
+    g_rx_outstanding = 4;
     g_last_rx_ticks = 0;
     rx_complete(&slots[1], kIOReturnSuccess, (void *)(uintptr_t)24);
     assert(!slots[1].gap_ticks && g_last_rx_ticks);
     uint64_t last = g_last_rx_ticks;
-    rx_complete(&slots[0], kIOReturnAborted, NULL);
-    rx_complete(&slots[0], kIOReturnSuccess, NULL);
+    rx_complete(&slots[2], kIOReturnAborted, NULL);
+    rx_complete(&slots[3], kIOReturnSuccess, NULL);
     assert(g_last_rx_ticks == last);
     rx_complete(&slots[0], kIOReturnSuccess, (void *)(uintptr_t)24);
     assert(slots[0].gap_ticks == g_last_rx_ticks - last && !slots[1].gap_ticks);
+    assert(slots[0].completed_ticks == g_last_rx_ticks && slots[1].completed_ticks == last);
+    assert(slots[1].pending_after == 3 && slots[0].pending_after == 0 && !g_rx_outstanding);
 
     struct stats_cursor stats = {.start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC)};
     FILE *log = tmpfile();
@@ -919,15 +985,15 @@ static void test_rx_diagnostics(void) {
     mach_timebase_info_data_t scale;
     assert(mach_timebase_info(&scale) == KERN_SUCCESS);
     uint64_t ticks = (200000ULL * scale.denom + scale.numer - 1) / scale.numer;
-    assert(forward_rx_packets(data, sizeof(data), ticks / 2) == 0);
+    assert(forward_rx_packets(data, sizeof(data), ticks / 2, 1) == 0);
     uint8_t one[32] = {0};
     put_le32(one + 24, 0x80000000u | (18 << 16));
     put_le32(one + 28, (24 << 16) | 1);
-    assert(forward_rx_packets(one, sizeof(one), ticks) == 0);
+    assert(forward_rx_packets(one, sizeof(one), ticks, 1) == 0);
     log_stats_if_changed(&stats, log);
     // A new session retains the cumulative totals but starts a fresh window.
     stats.start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    assert(forward_rx_packets(one, sizeof(one), 0) == 0);
+    assert(forward_rx_packets(one, sizeof(one), 0, 1) == 0);
     log_stats_if_changed(&stats, log);
     assert(fseek(log, start, SEEK_SET) == 0);
     char text[2048] = {0};
@@ -960,18 +1026,18 @@ static void test_rx_pairs(void) {
     put_le32(drop + 28, (24 << 16) | 1);
     g_bpf_fd = CAPTURE_FD;
     injections = 0;
-    assert(forward_rx_packets(good, sizeof(good), unit) == 0);
-    assert(forward_rx_packets(drop, sizeof(drop), 2 * unit) == 0);
-    assert(forward_rx_packets(drop, sizeof(drop), 7 * unit) == 0); // No duplicate reference.
-    assert(forward_rx_packets(good, sizeof(good), 3 * unit) == 0);
-    assert(forward_rx_packets(drop, sizeof(drop), 4 * unit) == 0);
+    assert(forward_rx_packets(good, sizeof(good), unit, 1) == 0);
+    assert(forward_rx_packets(drop, sizeof(drop), 2 * unit, 1) == 0);
+    assert(forward_rx_packets(drop, sizeof(drop), 7 * unit, 1) == 0); // No duplicate reference.
+    assert(forward_rx_packets(good, sizeof(good), 3 * unit, 1) == 0);
+    assert(forward_rx_packets(drop, sizeof(drop), 4 * unit, 1) == 0);
     log_stats_if_changed(&cursor, log);
     injections = 0;
-    assert(forward_rx_packets(good, sizeof(good), unit) == 0);
-    assert(forward_rx_packets(good, 0, 0) == 0); // ZLP breaks adjacency.
-    assert(forward_rx_packets(drop, sizeof(drop), unit) == 0);
-    assert(forward_rx_packets(good, sizeof(good), 0) == 0); // First callback has no gap.
-    assert(forward_rx_packets(drop, sizeof(drop), unit) == 0);
+    assert(forward_rx_packets(good, sizeof(good), unit, 1) == 0);
+    assert(forward_rx_packets(good, 0, 0, 1) == 0); // ZLP breaks adjacency.
+    assert(forward_rx_packets(drop, sizeof(drop), unit, 1) == 0);
+    assert(forward_rx_packets(good, sizeof(good), 0, 1) == 0); // First callback has no gap.
+    assert(forward_rx_packets(drop, sizeof(drop), unit, 1) == 0);
     log_stats_if_changed(&cursor, log);
     g_bpf_fd = -1;
     assert(fseek(log, start, SEEK_SET) == 0);
@@ -984,12 +1050,63 @@ static void test_rx_pairs(void) {
                         "avg-clean-gap-us=200 avg-drop-gap-us=300\n"));
 }
 
+static void test_rx_profile(void) {
+    // Use actual USB transfer sizes, not the lengths of the embedded frames.
+    struct stats_cursor cursor = {.start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC)};
+    FILE *log = tmpfile();
+    assert(log);
+    log_stats_if_changed(&cursor, log);
+    long start = ftell(log);
+    assert(start >= 0);
+    g_bpf_fd = CAPTURE_FD;
+    uint8_t data[USB_RX_BUF_SIZE] = {0};
+    const unsigned sizes[] = {24, 2048, 2056, 4096, 4104, 8192, 8200, 16384, 16392, USB_RX_BUF_SIZE};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        size_t len = sizes[i];
+        assert(rx_size_bin(len) == i / 2);
+        put_le32(data + len - 4, ((len - 8) << 16) | 1);
+        put_le32(data + len - 8, 16 << 16);
+        injections = 0;
+        assert(forward_rx_packets(data, len, 0, i ? 2 : 0) == 0);
+        put_le32(data + len - 8, 0x80000000u | (16 << 16));
+        assert(forward_rx_packets(data, len, 0, i ? 1 : 0) == 0);
+    }
+    g_bpf_fd = -1;
+    assert(forward_rx_packets(data, 0, 0, 0) == 0);
+    log_stats_if_changed(&cursor, log);
+    // Timing can fall in a later reporting window than the transfer.
+    mach_timebase_info_data_t scale;
+    assert(mach_timebase_info(&scale) == KERN_SUCCESS);
+    uint64_t ticks = 1000ULL * scale.denom;
+    record_rx_timing(ticks, 2 * ticks);
+    record_rx_timing(3 * ticks, 6 * ticks);
+    log_stats_if_changed(&cursor, log);
+    long end = ftell(log);
+    log_stats_if_changed(&cursor, log);
+    assert(ftell(log) == end && fseek(log, start, SEEK_SET) == 0);
+    char text[2048] = {0}, expected[192];
+    assert(fread(text, 1, sizeof(text) - 1, log) && feof(log));
+    fclose(log);
+    const char *queue = strstr(text, "[RX-QUEUE] at=");
+    assert(queue && !strstr(queue + 1, "[RX-QUEUE]"));
+    assert(strstr(queue, " pending-min=0 empty=2 drop-empty=1 clean=2,2,2,2,2 marked=2,2,2,2,2\n"));
+    const char *timing = strstr(queue, "[RX-TIME] at=");
+    assert(timing && !strstr(timing + 1, "[RX-TIME]"));
+    unsigned ns = 1000 * scale.numer;
+    snprintf(expected, sizeof(expected), " samples=2 avg-process-ns=%u max-process-ns=%u "
+             "avg-resubmit-ns=%u max-resubmit-ns=%u\n", 2 * ns, 3 * ns, 4 * ns, 6 * ns);
+    assert(strstr(timing, expected));
+    assert(rx_elapsed_ns(1, 1, (mach_timebase_info_data_t){0}) == -1);
+}
+
 static void *publish_test_drops(void *arg) {
     (void)arg;
     const struct rx_counts counts = {.errors = 4, .small = 1, .medium = 2, .large = 1};
     for (int i = 0; i < 120000; i++) {
         g_previous_rx = (struct rx_sample){.bytes = 72, .gap_ticks = 1};
-        publish_rx_errors(&counts, 1208, 2);
+        publish_rx_errors(&counts, 1208, 2, 0);
+        atomic_fetch_add_explicit(&g_clean_rx[1][0], 1, memory_order_relaxed);
+        if (i % RX_SAMPLE_PERIOD == 0) record_rx_timing(1, 2);
     }
     g_previous_rx.bytes = 0;
     return NULL;
@@ -1013,10 +1130,11 @@ static void test_concurrent_reports(void) {
     assert(fseek(log, start, SEEK_SET) == 0);
     char line[512];
     unsigned total = 0, pending = 0, pending_pairs = 0;
+    unsigned clean = 0, marked = 0, samples = 0, pending_marked = 0;
     while (fgets(line, sizeof(line), log)) {
         if (!strncmp(line, "[DELTA]", 7)) {
             const char *field = strstr(line, " RX-drop=");
-            assert(!pending && !pending_pairs && field && sscanf(field, " RX-drop=%u", &pending) == 1);
+            assert(!pending && !pending_pairs && !pending_marked && field && sscanf(field, " RX-drop=%u", &pending) == 1);
         } else if (!strncmp(line, "[RX-DROP]", 9)) {
             const char *field = strstr(line, " len-le64=");
             unsigned s, m, l, batches;
@@ -1026,16 +1144,31 @@ static void test_concurrent_reports(void) {
             assert(pending == s + m + l);
             total += pending;
             pending = 0;
-            pending_pairs = batches;
+            pending_pairs = pending_marked = batches;
         } else if (!strncmp(line, "[RX-PAIR]", 9)) {
             const char *field = strstr(line, " pairs=");
             unsigned pairs;
             assert(field && sscanf(field, " pairs=%u", &pairs) == 1 && pairs && pairs == pending_pairs);
             assert(strstr(field, " avg-clean-bytes=72 avg-drop-bytes=1208 "));
             pending_pairs = 0;
+        } else if (!strncmp(line, "[RX-QUEUE]", 10)) {
+            const char *field = strstr(line, " pending-min=");
+            unsigned min, empty, drop_empty, c, m;
+            assert(field && sscanf(field, " pending-min=%u empty=%u drop-empty=%u clean=%u,0,0,0,0 marked=%u",
+                                   &min, &empty, &drop_empty, &c, &m) == 5);
+            assert(m == pending_marked && m == empty && m == drop_empty && min == (m ? 0 : 1));
+            pending_marked = 0;
+            clean += c;
+            marked += m;
+        } else if (!strncmp(line, "[RX-TIME]", 9)) {
+            const char *field = strstr(line, " samples=");
+            unsigned n;
+            assert(field && sscanf(field, " samples=%u", &n) == 1);
+            samples += n;
         }
     }
-    assert(!pending && !pending_pairs && total == 480000 && !ferror(log));
+    assert(!pending && !pending_pairs && !pending_marked && total == 480000 && !ferror(log));
+    assert(marked == 120000 && clean == 120000 && samples == 119999 / RX_SAMPLE_PERIOD + 1);
     fclose(log);
 }
 
@@ -1085,6 +1218,7 @@ int main(void) {
     test_rx_padding();
     test_rx_diagnostics();
     test_rx_pairs();
+    test_rx_profile();
     test_concurrent_reports();
     puts("Link modes, USB framing and batching, async RX order, pipe recovery, teardown, error classification, and BPF bounds passed.");
     return 0;

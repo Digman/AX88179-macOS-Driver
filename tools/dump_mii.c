@@ -62,7 +62,7 @@ static int ax_mdio_read(IOUSBDeviceInterface182 **dev, uint16_t reg, uint16_t *v
 int main(void) {
     if (geteuid() != 0) { fprintf(stderr, "Run with sudo.\n"); return 1; }
     IOReturn error;
-    IOUSBDeviceInterface182 **dev = find_and_open_device(false, &error);
+    IOUSBDeviceInterface182 **dev = find_and_open_device(false, &error, NULL);
     if (!dev) {
         if (error != KERN_SUCCESS)
             fprintf(stderr, "Cannot open legacy AX88179 (0x%08x); stop the driver before diagnostics.\n", error);

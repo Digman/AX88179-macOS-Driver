@@ -88,6 +88,8 @@ static void measure(unsigned frames, unsigned length, bool drops) {
     submitted = completed = producer = consumer = 0;
     g_session_active = true;
     uint64_t before = g_rx_stats.packets, errors = g_rx_stats.errors, marked = g_rx_dropped;
+    struct rx_timing timing = g_rx_timing;
+    uint64_t empty = g_drops.empty;
     uint64_t start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
     receive_link(slots, &retry);
     uint64_t ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start;
@@ -95,13 +97,17 @@ static void measure(unsigned frames, unsigned length, bool drops) {
     unsigned expected = drops ? TRANSFERS / 100 : 0;
     assert(g_rx_stats.packets - before == TRANSFERS * frames - expected);
     assert(g_rx_stats.errors - errors == expected && g_rx_dropped - marked == expected);
+    assert(g_rx_timing.samples - timing.samples == 1 + (TRANSFERS - 1) / RX_SAMPLE_PERIOD);
+    assert(g_rx_timing.resubmit - timing.resubmit >= g_rx_timing.process - timing.process);
+    // Every hundredth callback ends a burst. Only depth four reaches zero.
+    assert(g_drops.empty - empty == (USB_RX_DEPTH == BURST ? expected : 0));
     // Retire the last pending mock reads before the stack slots expire.
     for (unsigned i = 0; i < USB_RX_DEPTH; i++) {
         assert(queue[i].callback && slots[i].pending);
         queue[i].callback(queue[i].context, kIOReturnAborted, NULL);
         queue[i].callback = NULL;
     }
-    assert(!rx_pending(slots));
+    assert(!rx_pending(slots) && g_rx_outstanding == 0);
     printf("depth=%u frames=%u bytes=%u transfers=%u marked=%u cpu-ns/transfer=%.2f\n",
            USB_RX_DEPTH, frames, length, TRANSFERS, expected, ns / (double)TRANSFERS);
 }

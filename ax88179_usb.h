@@ -69,8 +69,11 @@ static bool legacy_interface(IOUSBDeviceInterface182 **dev, IOReturn *error) {
 
 // Only the driver may ask the system's composite USB client to yield a verified legacy adapter.
 // Diagnostics must never displace a running driver. The caller closes and releases the returned device.
-static IOUSBDeviceInterface182 **find_and_open_device(bool allow_seize, IOReturn *open_error) {
+// An optional registry ID identifies this enumeration, not the port. Zero means unknown.
+static IOUSBDeviceInterface182 **find_and_open_device(bool allow_seize, IOReturn *open_error,
+                                                     uint64_t *registry_id) {
     *open_error = KERN_SUCCESS;
+    if (registry_id) *registry_id = 0;
     CFMutableDictionaryRef matching = create_device_matching();
     io_iterator_t iterator;
     IOReturn status = matching ? IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
@@ -95,6 +98,8 @@ static IOUSBDeviceInterface182 **find_and_open_device(bool allow_seize, IOReturn
             IOObjectRelease(service);
             continue;
         }
+        uint64_t id = 0;
+        if (registry_id && IORegistryEntryGetRegistryEntryID(service, &id) != KERN_SUCCESS) id = 0;
         IOCFPlugInInterface **plugin = NULL;
         SInt32 score;
         IOReturn kr = IOCreatePlugInInterfaceForService(service, kIOUSBDeviceUserClientTypeID,
@@ -114,7 +119,11 @@ static IOUSBDeviceInterface182 **find_and_open_device(bool allow_seize, IOReturn
         if (legacy_interface(dev, open_error)) {
             kr = (*dev)->USBDeviceOpen(dev);
             if (kr == kIOReturnExclusiveAccess && allow_seize) kr = (*dev)->USBDeviceOpenSeize(dev);
-            if (kr == KERN_SUCCESS) { *open_error = KERN_SUCCESS; break; }
+            if (kr == KERN_SUCCESS) {
+                *open_error = KERN_SUCCESS;
+                if (registry_id) *registry_id = id;
+                break;
+            }
             *open_error = kr;
         }
         (*dev)->Release(dev);

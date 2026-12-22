@@ -78,6 +78,12 @@ static IOReturn make_plugin(io_service_t service, IOCFPlugInInterface ***out, SI
     *out = &plugin;
     return KERN_SUCCESS;
 }
+static bool missing_id;
+static kern_return_t fake_id(io_service_t service, uint64_t *id) {
+    *id = 0x100000000ULL + service;
+    return missing_id ? kIOReturnNoDevice : KERN_SUCCESS;
+}
+#define IORegistryEntryGetRegistryEntryID fake_id
 #define IOServiceGetMatchingServices(port, dict, it) fake_services(dict, it)
 #define IOIteratorNext next_device
 #define IOObjectRelease(obj) ((void)(obj))
@@ -87,19 +93,22 @@ static IOReturn make_plugin(io_service_t service, IOCFPlugInInterface ***out, SI
 
 int main(void) {
     IOReturn error;
+    uint64_t id = 99;
     names[0] = CFSTR("AX88179B");
     names[1] = CFSTR("AX88179A");
     names[2] = NULL;
     names[3] = CFSTR("AX88179");
     total = 3;
-    assert(!find_and_open_device(true, &error) && !plugins && !opens && !seizes);
+    assert(!find_and_open_device(true, &error, &id) && !id && !plugins && !opens && !seizes);
     total = 4;
-    assert(find_and_open_device(true, &error) == &device && plugins == 1 && opens == 1 && !seizes);
-    assert(error == KERN_SUCCESS);
+    assert(find_and_open_device(true, &error, &id) == &device && plugins == 1 && opens == 1 && !seizes);
+    assert(error == KERN_SUCCESS && id == 0x100000004ULL);
     (*device).Release(&device);
 
     active_config = superspeed;
-    assert(find_and_open_device(true, &error) == &device && opens == 2 && !seizes);
+    missing_id = true;
+    assert(find_and_open_device(true, &error, &id) == &device && !id && opens == 2 && !seizes);
+    missing_id = false;
     (*device).Release(&device);
     active_config = config;
     CFMutableDictionaryRef info;
@@ -113,25 +122,26 @@ int main(void) {
 
     opens = releases = 0;
     configurations = 2;
-    assert(!find_and_open_device(true, &error) && !opens && !seizes && releases == 2);
+    assert(!find_and_open_device(true, &error, &id) && !opens && !seizes && releases == 2);
     configurations = 1;
     // Same product string, wrong class, subclass, protocol, topology, or truncated endpoints.
     const uint8_t mutations[][2] = {{14,2}, {15,13}, {16,1}, {4,2}, {13,2}, {2,32}, {27,0x82}, {21,3}};
     for (size_t i = 0; i < sizeof(mutations) / sizeof(mutations[0]); i++) {
         uint8_t offset = mutations[i][0], saved = config[offset];
         config[offset] = mutations[i][1];
-        assert(!find_and_open_device(true, &error) && !opens && !seizes);
+        assert(!find_and_open_device(true, &error, &id) && !opens && !seizes);
         config[offset] = saved;
     }
     descriptor_error = kIOReturnNoDevice;
-    assert(!find_and_open_device(true, &error) && error == descriptor_error && !opens && !seizes);
+    assert(!find_and_open_device(true, &error, &id) && error == descriptor_error && !opens && !seizes);
     descriptor_error = KERN_SUCCESS;
     open_error = kIOReturnExclusiveAccess;
-    assert(!find_and_open_device(false, &error) && error == open_error && opens == 1 && !seizes);
-    assert(find_and_open_device(true, &error) == &device && opens == 2 && seizes == 1);
+    assert(!find_and_open_device(false, &error, NULL) && error == open_error && opens == 1 && !seizes);
+    assert(find_and_open_device(true, &error, &id) == &device && opens == 2 && seizes == 1);
+    assert(id == 0x100000004ULL);
     (*device).Release(&device);
     open_error = kIOReturnNotReady;
-    assert(!find_and_open_device(true, &error) && error == open_error && seizes == 1);
+    assert(!find_and_open_device(true, &error, &id) && !id && error == open_error && seizes == 1);
     puts("Mixed AX88179/B/A, NCM rejection, descriptor errors and exclusive access passed.");
     return 0;
 }

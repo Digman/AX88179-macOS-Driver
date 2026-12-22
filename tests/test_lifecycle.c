@@ -3,16 +3,32 @@
 #include <sys/wait.h>
 #include <net/if.h>
 #include <string.h>
+#include <sys/ioctl.h>
 
 static unsigned interfaces[2], removals;
 static int fail_second, child_status, replace_second;
+static int peer_status, peer_calls, flush_error;
+static void during_peer(void);
+static int test_ioctl(int fd, unsigned long request, void *arg) {
+    (void)fd; (void)request; (void)arg;
+    return flush_error;
+}
 static unsigned test_if_index(const char *name) {
     return interfaces[!strcmp(name, "feth1")];
 }
 static int test_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
                       const posix_spawnattr_t *attributes, char *const args[], char *const env[]) {
     (void)actions; (void)attributes; (void)env;
-    assert(!strcmp(path, "/sbin/ifconfig") && !strcmp(args[2], "destroy"));
+    assert(!strcmp(path, "/sbin/ifconfig"));
+    if (!strcmp(args[2], "peer")) {
+        assert(!strcmp(args[1], "feth0") && !strcmp(args[3], "feth1"));
+        peer_calls++;
+        during_peer();
+        *pid = 123;
+        child_status = peer_status;
+        return 0;
+    }
+    assert(!strcmp(args[2], "destroy"));
     unsigned i = !strcmp(args[1], "feth1");
     child_status = i && fail_second ? 256 : 0;
     if (!child_status) { interfaces[i] = 0; removals++; }
@@ -34,6 +50,7 @@ static int read_wake(const char *name, void *value, size_t *size, void *input, s
     return wake_error;
 }
 #define sysctlbyname read_wake
+#define ioctl test_ioctl
 #define if_nametoindex test_if_index
 #define posix_spawn test_spawn
 #define waitpid test_waitpid
@@ -97,8 +114,89 @@ static void test_open_retry(void) {
     assert(open_retry_delay(&retry, kIOReturnExclusiveAccess, false) == 50);
 }
 
+static bool fail_during_peer, frame_during_peer, bad_during_peer;
+static void during_peer(void) {
+    assert(g_rx_probe != PROBE_OFF && pthread_mutex_trylock(&g_tx_lock) == EBUSY);
+    if (fail_during_peer) rx_usb_failure("test completion", kIOReturnNotResponding);
+    if (frame_during_peer) probe_sample(PROBE_IDLE, true);
+    if (bad_during_peer) probe_sample(PROBE_IDLE, false);
+}
+
+static void test_publish(void) {
+    bool peered = false;
+    enum rx_probe probe = PROBE_IDLE;
+    g_rx_probe = probe;
+    g_running = g_session_active = g_link_ready = true;
+    flush_error = -1;
+    assert(!publish_link(&peered, &probe) && !peered && !peer_calls && g_rx_probe == PROBE_IDLE);
+    flush_error = 0;
+    peer_status = 256;
+    assert(!publish_link(&peered, &probe) && !peered && peer_calls == 1 && g_rx_probe == PROBE_IDLE);
+    peer_status = 0;
+    fail_during_peer = true;
+    assert(!publish_link(&peered, &probe) && peered && !g_session_active && g_rx_probe == PROBE_IDLE);
+    fail_during_peer = peered = false;
+    g_session_active = true;
+    bad_during_peer = true;
+    assert(!publish_link(&peered, &probe) && peered && g_rx_probe == PROBE_INVALID);
+    bad_during_peer = peered = false;
+    g_rx_probe = probe = PROBE_IDLE;
+    assert(publish_link(&peered, &probe) && peered && probe == PROBE_IDLE && g_rx_probe == PROBE_OFF);
+    peered = false;
+    g_rx_probe = probe = PROBE_IDLE;
+    frame_during_peer = true;
+    assert(publish_link(&peered, &probe) && peered && probe == PROBE_VALID && g_rx_probe == PROBE_OFF);
+    probe_sample(PROBE_IDLE, false);
+    assert(g_rx_probe == PROBE_OFF);
+    frame_during_peer = peered = false;
+    g_rx_probe = probe = PROBE_VALID;
+    assert(publish_link(&peered, &probe) && peered && probe == PROBE_VALID && g_rx_probe == PROBE_OFF);
+    g_session_active = g_link_ready = false;
+}
+
+static void test_session_retry(void) {
+    struct session_retry retry = {0};
+    const uint64_t original = 0x100000001ULL, next = 0x200000001ULL;
+    uint64_t now = 100;
+    assert(!session_device(&retry, original, now));
+    assert(!retry.step && session_retry_delay(&retry, false, now) == 1000);
+    const int expected[] = {1000, 5000, 15000, 60000};
+    for (unsigned i = 0; i < 127; i++) {
+        unsigned step = i < 4 ? i : 3;
+        assert(session_retry_delay(&retry, true, now) == expected[step]);
+        // Open success, a missing registry ID, or an unrelated session
+        // failure must not make a flapping device look healthy.
+        assert(session_device(&retry, 0, now) == expected[step]);
+        assert(session_device(&retry, original, retry.deadline - 1) == 1);
+        now = retry.deadline;
+        assert(!session_device(&retry, original, now));
+        assert(retry.step == step + 1 && session_retry_delay(&retry, false, now) == expected[step]);
+        now = retry.deadline;
+    }
+    assert(stop_child(SIGTERM, true, session_retry_delay(&retry, false, now)) == 0);
+    assert(!session_device(&retry, next, now + 1));
+    assert(!retry.step && retry.registry_id == next);
+    assert(session_retry_delay(&retry, true, now) == 1000);
+    assert(!session_stable(59999999999ULL, 8, 9));
+    assert(!session_stable(60000000000ULL, 8, 8));
+    assert(session_stable(60000000000ULL, 8, 9));
+
+    uint64_t since = 0;
+    assert(probe_decision(PROBE_OFF, 1, &since) == PROBE_PUBLISH);
+    assert(probe_decision(PROBE_ARMING, 10000000000ULL, &since) == PROBE_WAIT && since == 0);
+    uint64_t start = 12000000000ULL;
+    assert(probe_decision(PROBE_IDLE, start, &since) == PROBE_WAIT && since == start);
+    assert(probe_decision(PROBE_VALID, start + 4999999999ULL, &since) == PROBE_WAIT);
+    assert(probe_decision(PROBE_VALID, start + 5000000000ULL, &since) == PROBE_PUBLISH);
+    assert(probe_decision(PROBE_IDLE, start + 9999999999ULL, &since) == PROBE_WAIT);
+    assert(probe_decision(PROBE_IDLE, start + 10000000000ULL, &since) == PROBE_PUBLISH);
+    assert(probe_decision(PROBE_INVALID, start + 10000000000ULL, &since) == PROBE_RETRY);
+}
+
 int main(void) {
     test_open_retry();
+    test_session_retry();
+    test_publish();
     int failures = 0;
     const int stop_signals[] = {SIGTERM, SIGINT, SIGHUP};
     for (int i = 0; i < 3; i++) {
