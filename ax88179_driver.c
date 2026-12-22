@@ -99,7 +99,11 @@
 #define MAX_FRAME_SIZE          1518
 
 #define USB_RX_BUF_SIZE         65536
+#ifndef USB_RX_DEPTH
 #define USB_RX_DEPTH            4
+#endif
+_Static_assert(USB_RX_DEPTH == 4 || USB_RX_DEPTH == 6 || USB_RX_DEPTH == 8,
+               "Supported USB RX queue depths: 4, 6, 8");
 #if defined(__arm64__)
 #define USB_BUFFER_ALIGNMENT    16384
 #else
@@ -343,10 +347,19 @@ static int open_bpf_on_interface(const char *ifname, bool allow_batch) {
 
 // The RX thread publishes a whole transfer's drop details together. Neither
 // successful transfers nor per-frame processing acquire the reporting lock.
+struct rx_sample {
+    uint64_t bytes, gap_ticks;
+};
+// RX worker only. Pair the start of a drop run with the preceding clean
+// transfer in submission order. A zero byte count invalidates the reference.
+static struct rx_sample g_previous_rx;
+
 struct drop_window {
     uint64_t small, medium, large, batches;
     uint64_t max_gap_ticks;
     size_t max_usb_bytes;
+    uint64_t pairs;
+    struct rx_sample clean_sum, drop_sum;
 };
 static pthread_mutex_t g_drop_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct drop_window g_drops;
@@ -369,6 +382,13 @@ static void publish_rx_errors(const struct rx_counts *counts, size_t bytes, uint
     g_drops.medium += counts->medium;
     g_drops.large += counts->large;
     g_drops.batches++;
+    if (g_previous_rx.bytes && g_previous_rx.gap_ticks && gap_ticks) {
+        g_drops.pairs++;
+        g_drops.clean_sum.bytes += g_previous_rx.bytes;
+        g_drops.clean_sum.gap_ticks += g_previous_rx.gap_ticks;
+        g_drops.drop_sum.bytes += bytes;
+        g_drops.drop_sum.gap_ticks += gap_ticks;
+    }
     if (bytes > g_drops.max_usb_bytes) g_drops.max_usb_bytes = bytes;
     if (gap_ticks > g_drops.max_gap_ticks) g_drops.max_gap_ticks = gap_ticks;
     g_rx_stats.errors += counts->errors;
@@ -429,8 +449,9 @@ static int deliver_rx_frame(struct rx_batch *batch, struct rx_counts *counts,
     header.bh_caplen = header.bh_datalen = (bpf_u_int32)length;
     uint8_t *dest = batch->data + batch->length;
     memcpy(dest, &header, sizeof(header));
+    // Clear the final aligned word. The payload restores all overlapping bytes.
+    memset(dest + span - BPF_ALIGNMENT, 0, BPF_ALIGNMENT);
     memcpy(dest + sizeof(header), frame, length);
-    memset(dest + sizeof(header) + length, 0, span - sizeof(header) - length);
     batch->length += span;
     batch->frames++;
     return 0;
@@ -443,11 +464,16 @@ static uint32_t read_le32(const uint8_t *data) {
 }
 
 static int forward_rx_packets(const uint8_t *data, size_t length, uint64_t gap_ticks) {
-    if (length == 0) return 0;
-    if (length < 4) return -1;
+    if (length < 4) {
+        g_previous_rx.bytes = 0;
+        return length ? -1 : 0;
+    }
     uint32_t trailer = read_le32(data + length - 4);
     size_t count = trailer & 0xffff, headers = trailer >> 16, offset = 0;
-    if (!count || headers + count * 4 > length - 4) return -1;
+    if (!count || headers + count * 4 > length - 4) {
+        g_previous_rx.bytes = 0;
+        return -1;
+    }
 
     // Publish once per USB transfer, including frames delivered before a malformed tail.
     struct rx_counts counts = {0};
@@ -484,6 +510,10 @@ static int forward_rx_packets(const uint8_t *data, size_t length, uint64_t gap_t
     if (flush_rx_batch(&batch, &counts) != 0) result = -1;
     if (counts.packets) atomic_fetch_add_explicit(&g_rx_stats.packets, counts.packets, memory_order_relaxed);
     if (counts.errors) publish_rx_errors(&counts, length, gap_ticks);
+    g_previous_rx = (struct rx_sample){
+        .bytes = (!result && counts.packets && !counts.errors) ? length : 0,
+        .gap_ticks = gap_ticks,
+    };
     if (counts.writes) atomic_fetch_add_explicit(&g_rx_stats.writes, counts.writes, memory_order_relaxed);
     return result;
 }
@@ -617,6 +647,7 @@ static void receive_link(struct rx_slot *slots, struct rx_recovery *retry) {
     bool rearming = retry->fault != kIOReturnSuccess;
     retry->fault = kIOReturnSuccess;
     g_last_rx_ticks = 0;
+    g_previous_rx.bytes = 0;
     g_failed_rx = NULL;
     memset(slots, 0, sizeof(*slots) * USB_RX_DEPTH);
     for (size_t i = 0; i < USB_RX_DEPTH; i++) {
@@ -651,7 +682,9 @@ static void receive_link(struct rx_slot *slots, struct rx_recovery *retry) {
                 g_session_active = false;
                 return;
             }
-        } else if (slot->status != kIOReturnTimeout && slot->status != kIOUSBTransactionTimeout) {
+        } else if (slot->status == kIOReturnTimeout || slot->status == kIOUSBTransactionTimeout) {
+            g_previous_rx.bytes = 0;
+        } else {
             rx_transfer_error(retry, "completion", slot->status, slot->length);
             return;
         }
@@ -1232,6 +1265,11 @@ struct stats_cursor {
     uint64_t rx, tx, rx_errors, tx_errors, start_ns;
 };
 
+static int64_t rx_gap_us(uint64_t ticks, uint64_t count, mach_timebase_info_data_t scale) {
+    if (!scale.denom) return -1;
+    return (int64_t)((__uint128_t)ticks * scale.numer / scale.denom / count / 1000);
+}
+
 static void log_stats_if_changed(struct stats_cursor *prev, FILE *out) {
     struct stats_cursor now = {
         .rx = g_rx_stats.packets, .tx = g_tx_stats.packets,
@@ -1267,13 +1305,19 @@ static void log_stats_if_changed(struct stats_cursor *prev, FILE *out) {
     if (drops.batches) {
         // Keep timebase conversion off the USB completion path.
         mach_timebase_info_data_t scale;
-        int64_t gap_us = -1;
-        if (mach_timebase_info(&scale) == KERN_SUCCESS)
-            gap_us = (int64_t)((__uint128_t)drops.max_gap_ticks * scale.numer / scale.denom / 1000);
+        if (mach_timebase_info(&scale) != KERN_SUCCESS) scale = (mach_timebase_info_data_t){0};
         fprintf(out, "[RX-DROP] at=%s len-le64=%llu len-65-512=%llu len-gt512=%llu "
                      "batches=%llu max-usb-bytes=%zu max-callback-gap-us=%lld\n",
                      at, drops.small, drops.medium, drops.large, drops.batches,
-                     drops.max_usb_bytes, gap_us);
+                     drops.max_usb_bytes, rx_gap_us(drops.max_gap_ticks, 1, scale));
+        if (drops.pairs) {
+            fprintf(out, "[RX-PAIR] at=%s pairs=%llu avg-clean-bytes=%llu avg-drop-bytes=%llu "
+                         "avg-clean-gap-us=%lld avg-drop-gap-us=%lld\n",
+                         at, drops.pairs, drops.clean_sum.bytes / drops.pairs,
+                         drops.drop_sum.bytes / drops.pairs,
+                         rx_gap_us(drops.clean_sum.gap_ticks, drops.pairs, scale),
+                         rx_gap_us(drops.drop_sum.gap_ticks, drops.pairs, scale));
+        }
     }
 }
 
@@ -1414,7 +1458,8 @@ int main(int argc, char **argv) {
         if (run_ifconfig("feth0", "ether", address) != 0) goto end_session;
         char at[32];
         log_timestamp(at);
-        printf("[+] USB bulk IN=%u OUT=%u max-packet=%u at=%s\n", g_bulk_in, g_bulk_out, g_max_packet, at);
+        printf("[+] USB bulk IN=%u OUT=%u max-packet=%u rx-depth=%u at=%s\n",
+               g_bulk_in, g_bulk_out, g_max_packet, USB_RX_DEPTH, at);
         if (pipe(tx_stop) < 0 || fcntl(tx_stop[0], F_SETFD, FD_CLOEXEC) < 0 ||
             fcntl(tx_stop[1], F_SETFD, FD_CLOEXEC) < 0) {
             perror("[-] TX stop pipe");

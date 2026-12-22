@@ -337,7 +337,7 @@ static void test_tx_relink(enum tx_pause stage) {
 
 enum rx_case {
     RX_BPF_FAILURE, RX_USB_FAILURE, RX_SETUP_FAILURE, RX_SUBMIT_FAILURE, RX_OVERSIZE,
-    RX_REORDER, RX_DISCONNECT, RX_RELINK, RX_QUIET_EXIT, RX_NO_CALLBACK,
+    RX_REORDER, RX_WRAP, RX_DISCONNECT, RX_RELINK, RX_QUIET_EXIT, RX_NO_CALLBACK,
     RX_RECOVER, RX_SUBMIT_STALL, RX_INITIAL_STALL, RX_PARTIAL, RX_ABORT_FAIL, RX_DRAIN_GONE,
     RX_STATUS_GONE, RX_CLEAR_FAIL, RX_STILL_STALLED, RX_STOP_CLEAR, RX_STOP_DRAIN,
     RX_REARM_FAIL, RX_REPEAT, RX_COOLDOWN, RX_LATE_PARTIAL, RX_OUT_OF_ORDER_FAULT, RX_FIRST_STALL
@@ -354,7 +354,7 @@ static struct {
     enum rx_case scenario;
     bool cancelling;
     CFRunLoopSourceRef source;
-    struct mock_request requests[12];
+    struct mock_request requests[4 * USB_RX_DEPTH];
     unsigned submits, events, aborts, cancelled, checks, clears, first_new;
 } mock_rx;
 
@@ -380,7 +380,7 @@ static void deliver_rx(void *info) {
         if (mock_rx.scenario == RX_STOP_DRAIN) g_link_ready = g_session_active = false;
         return;
     }
-    assert(mock_rx.submits >= 4 && g_rx_busy);
+    assert(mock_rx.submits >= USB_RX_DEPTH && g_rx_busy);
     unsigned n = mock_rx.events++;
     if (mock_rx.checks) {
         unsigned first = mock_rx.first_new;
@@ -411,12 +411,19 @@ static void deliver_rx(void *info) {
         if (mock_rx.scenario == RX_RECOVER) finish_rx(1, kIOReturnSuccess, 24);
         if (mock_rx.scenario == RX_DRAIN_GONE) finish_rx(2, kIOReturnNoDevice, 0);
         finish_rx(0, kIOReturnNotResponding, mock_rx.scenario == RX_PARTIAL ? 24 : 0);
+    } else if (mock_rx.scenario == RX_WRAP) {
+        // Complete each entire queue backwards, including after two wraps.
+        assert(n <= 3 && mock_rx.submits == (n + 1) * USB_RX_DEPTH);
+        if (n == 3) { g_session_active = false; return; }
+        for (unsigned i = USB_RX_DEPTH; i; i--)
+            finish_rx(n * USB_RX_DEPTH + i - 1, kIOReturnSuccess, 24);
+        CFRunLoopSourceSignal(mock_rx.source);
     } else if (mock_rx.scenario == RX_REORDER) {
         // Second request completes first. Retire the next two as timeout and ZLP.
         switch (n) {
         case 0: finish_rx(1, kIOReturnSuccess, 24); break;
-        case 1: assert(mock_rx.submits == 4); finish_rx(0, kIOReturnSuccess, 24); break;
-        case 2: assert(mock_rx.submits == 6); finish_rx(2, kIOReturnTimeout, 0); break;
+        case 1: assert(mock_rx.submits == USB_RX_DEPTH); finish_rx(0, kIOReturnSuccess, 24); break;
+        case 2: assert(mock_rx.submits == USB_RX_DEPTH + 2); finish_rx(2, kIOReturnTimeout, 0); break;
         case 3: finish_rx(3, kIOReturnSuccess, 0); break;
         case 4: finish_rx(4, kIOReturnSuccess, 24); break;
         case 5: g_session_active = false; return;
@@ -424,8 +431,8 @@ static void deliver_rx(void *info) {
         }
         CFRunLoopSourceSignal(mock_rx.source);
     } else if (mock_rx.scenario == RX_RELINK) {
-        assert(n == 0 && mock_rx.cancelled == 4);
-        finish_rx(4, kIOReturnSuccess, 24);
+        assert(n == 0 && mock_rx.cancelled == USB_RX_DEPTH);
+        finish_rx(USB_RX_DEPTH, kIOReturnSuccess, 24);
     } else {
         assert(n == 0);
         if (mock_rx.scenario == RX_DISCONNECT) g_link_ready = false;
@@ -450,11 +457,11 @@ static IOReturn mock_submit(void *self, UInt8 pipe, void *buf, UInt32 size, UInt
     assert(idle == 0 && timeout == 0 && g_link_ready && g_session_active);
     unsigned n = mock_rx.submits;
     if (mock_rx.scenario == RX_SUBMIT_FAILURE && n == 2) return kIOReturnError;
-    if (!mock_rx.checks && ((mock_rx.scenario == RX_SUBMIT_STALL && n == 4) ||
+    if (!mock_rx.checks && ((mock_rx.scenario == RX_SUBMIT_STALL && n == USB_RX_DEPTH) ||
                             (mock_rx.scenario == RX_INITIAL_STALL && n == 2) ||
                             (mock_rx.scenario == RX_FIRST_STALL && n == 0))) return kIOUSBPipeStalled;
-    if (mock_rx.scenario == RX_REARM_FAIL && n == 6) return kIOUSBPipeStalled;
-    assert(n < 12 && !mock_rx.cancelling && g_running && g_rx_busy);
+    if (mock_rx.scenario == RX_REARM_FAIL && n == USB_RX_DEPTH + 2) return kIOUSBPipeStalled;
+    assert(n < sizeof(mock_rx.requests) / sizeof(mock_rx.requests[0]) && !mock_rx.cancelling && g_running && g_rx_busy);
     for (unsigned i = 0; i < n; i++)
         assert(!mock_rx.requests[i].callback ||
                (mock_rx.requests[i].context != context && mock_rx.requests[i].buffer != buf));
@@ -468,9 +475,9 @@ static IOReturn mock_submit(void *self, UInt8 pipe, void *buf, UInt32 size, UInt
     if (mock_rx.checks) {
         if (n == mock_rx.first_new + USB_RX_DEPTH - 1) CFRunLoopSourceSignal(mock_rx.source);
     } else if (mock_rx.scenario == RX_RELINK) {
-        if (n == 7) CFRunLoopSourceSignal(mock_rx.source);
+        if (n == 2 * USB_RX_DEPTH - 1) CFRunLoopSourceSignal(mock_rx.source);
         relink_submits = n + 1;
-    } else if (n == 3 && mock_rx.scenario != RX_QUIET_EXIT) {
+    } else if (n == USB_RX_DEPTH - 1 && mock_rx.scenario != RX_QUIET_EXIT) {
         CFRunLoopSourceSignal(mock_rx.source);
     }
     return kIOReturnSuccess;
@@ -539,16 +546,16 @@ static void run_mock_rx(enum rx_case scenario, unsigned submitted, unsigned canc
         pthread_t receiver;
         relink_submits = 0;
         assert(pthread_create(&receiver, NULL, rx_worker_thread, NULL) == 0);
-        for (int i = 0; i < 2000 && relink_submits < 4; i++) usleep(1000);
-        assert(relink_submits == 4 && g_rx_busy);
+        for (int i = 0; i < 2000 && relink_submits < USB_RX_DEPTH; i++) usleep(1000);
+        assert(relink_submits == USB_RX_DEPTH && g_rx_busy);
         g_link_ready = false;
         notify_rx_worker();
         for (int i = 0; i < 2000 && g_rx_busy; i++) usleep(1000);
-        assert(!g_rx_busy && g_session_active && mock_rx.cancelled == 4);
+        assert(!g_rx_busy && g_session_active && mock_rx.cancelled == USB_RX_DEPTH);
         g_link_ready = true;
         notify_rx_worker();
-        for (int i = 0; i < 2000 && relink_submits < 9; i++) usleep(1000);
-        assert(relink_submits == 9);
+        for (int i = 0; i < 2000 && relink_submits < 2 * USB_RX_DEPTH + 1; i++) usleep(1000);
+        assert(relink_submits == 2 * USB_RX_DEPTH + 1);
         g_link_ready = g_session_active = false;
         notify_rx_worker();
         alarm(5);
@@ -573,6 +580,7 @@ static void run_mock_rx(enum rx_case scenario, unsigned submitted, unsigned canc
 }
 
 static void test_rx_recovery(int reader) {
+    const unsigned depth = USB_RX_DEPTH;
     struct rx_recovery retry = {.started_ns = 100, .packets = 7};
     assert(!rx_can_retry(&retry, 5000000099ULL, 8));
     assert(!rx_can_retry(&retry, 5000000100ULL, 7));
@@ -580,56 +588,57 @@ static void test_rx_recovery(int reader) {
 
     uint8_t frame[64];
     uint64_t errors = g_rx_usb_error;
-    run_mock_rx(RX_RECOVER, 9, 6);
+    run_mock_rx(RX_RECOVER, 2 * depth + 1, 2 * depth - 2);
     assert(mock_rx.checks == 1 && !mock_rx.clears);
-    assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == 4);
-    run_mock_rx(RX_SUBMIT_STALL, 9, 7);
+    assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == depth);
+    run_mock_rx(RX_SUBMIT_STALL, 2 * depth + 1, 2 * depth - 1);
     assert(mock_rx.checks == 2 && mock_rx.clears == 1);
     assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == 0);
-    assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == 4);
-    run_mock_rx(RX_INITIAL_STALL, 7, 6);
+    assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == depth);
+    run_mock_rx(RX_INITIAL_STALL, depth + 3, depth + 2);
     assert(mock_rx.checks == 2 && mock_rx.clears == 1);
     assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == 2);
-    run_mock_rx(RX_FIRST_STALL, 5, 4);
+    run_mock_rx(RX_FIRST_STALL, depth + 1, depth);
     assert(mock_rx.checks == 2 && mock_rx.clears == 1);
     assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == 0);
-    run_mock_rx(RX_STOP_DRAIN, 4, 3);
+    run_mock_rx(RX_STOP_DRAIN, depth, depth - 1);
     assert(!mock_rx.checks);
-    run_mock_rx(RX_STOP_CLEAR, 4, 3);
+    run_mock_rx(RX_STOP_CLEAR, depth, depth - 1);
     assert(mock_rx.checks == 1 && mock_rx.clears == 1);
     assert(g_rx_usb_error == errors);
 
-    run_mock_rx(RX_LATE_PARTIAL, 4, 2);
+    run_mock_rx(RX_LATE_PARTIAL, depth, depth - 2);
     assert(!mock_rx.checks);
     alarm(5);
-    run_mock_rx(RX_OUT_OF_ORDER_FAULT, 9, 7);
+    run_mock_rx(RX_OUT_OF_ORDER_FAULT, 2 * depth + 1, 2 * depth - 1);
     alarm(0);
     assert(mock_rx.checks == 1 && !mock_rx.clears);
-    assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == 4);
-    run_mock_rx(RX_PARTIAL, 4, 3);
+    assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == depth);
+    run_mock_rx(RX_PARTIAL, depth, depth - 1);
     assert(!mock_rx.checks);
-    run_mock_rx(RX_ABORT_FAIL, 4, 3);
+    run_mock_rx(RX_ABORT_FAIL, depth, depth - 1);
     assert(!mock_rx.checks);
-    run_mock_rx(RX_DRAIN_GONE, 4, 2);
+    run_mock_rx(RX_DRAIN_GONE, depth, depth - 2);
     assert(!mock_rx.checks);
-    run_mock_rx(RX_STATUS_GONE, 4, 3);
+    run_mock_rx(RX_STATUS_GONE, depth, depth - 1);
     assert(mock_rx.checks == 1 && !mock_rx.clears);
-    run_mock_rx(RX_CLEAR_FAIL, 4, 3);
+    run_mock_rx(RX_CLEAR_FAIL, depth, depth - 1);
     assert(mock_rx.checks == 1 && mock_rx.clears == 1);
-    run_mock_rx(RX_STILL_STALLED, 4, 3);
+    run_mock_rx(RX_STILL_STALLED, depth, depth - 1);
     assert(mock_rx.checks == 2 && mock_rx.clears == 1);
-    run_mock_rx(RX_REARM_FAIL, 6, 5);
+    run_mock_rx(RX_REARM_FAIL, depth + 2, depth + 1);
     assert(mock_rx.checks == 1);
-    run_mock_rx(RX_REPEAT, 8, 6);
+    run_mock_rx(RX_REPEAT, 2 * depth, 2 * depth - 2);
     assert(mock_rx.checks == 1);
-    run_mock_rx(RX_COOLDOWN, 9, 6);
+    run_mock_rx(RX_COOLDOWN, 2 * depth + 1, 2 * depth - 2);
     assert(mock_rx.checks == 1 && !mock_rx.clears);
-    assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == 4);
+    assert(read(reader, frame, sizeof(frame)) == 14 && frame[0] == depth);
     assert(read(reader, frame, sizeof(frame)) < 0 && errno == EAGAIN);
     assert(g_rx_usb_error == errors + 10);
 }
 
 static void test_rx(void) {
+    const unsigned depth = USB_RX_DEPTH;
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sockets) == 0);
     assert(fcntl(sockets[1], F_SETFL, O_NONBLOCK) == 0);
@@ -677,37 +686,43 @@ static void test_rx(void) {
     assert(dup2(null, STDERR_FILENO) >= 0);
     close(sockets[0]);
     g_bpf_fd = -1;
-    run_mock_rx(RX_BPF_FAILURE, 4, 3);
+    run_mock_rx(RX_BPF_FAILURE, depth, depth - 1);
     // Preserve the pre-0.1.5 total: one failed frame and one session failure.
     assert(g_rx_stats.packets == 3 && g_rx_stats.errors == 6);
     assert(g_rx_bpf_error == 1 && g_rx_forward_error == 1 && g_rx_usb_error == 0);
-    run_mock_rx(RX_USB_FAILURE, 4, 3);
+    run_mock_rx(RX_USB_FAILURE, depth, depth - 1);
     assert(g_rx_usb_error == 1 && g_rx_stats.errors == 7);
     run_mock_rx(RX_SETUP_FAILURE, 0, 0);
     run_mock_rx(RX_SUBMIT_FAILURE, 2, 2);
     assert(g_rx_usb_error == 3 && g_rx_stats.errors == 9);
-    run_mock_rx(RX_OVERSIZE, 4, 3);
+    run_mock_rx(RX_OVERSIZE, depth, depth - 1);
     assert(g_rx_forward_error == 2 && g_rx_stats.errors == 10);
     close(sockets[1]);
     assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sockets) == 0);
     assert(fcntl(sockets[1], F_SETFL, O_NONBLOCK) == 0);
     g_bpf_fd = sockets[0];
-    run_mock_rx(RX_DISCONNECT, 4, 3);
+    run_mock_rx(RX_DISCONNECT, depth, depth - 1);
     assert(read(sockets[1], frame, sizeof(frame)) < 0 && errno == EAGAIN);
-    run_mock_rx(RX_REORDER, 9, 4);
+    run_mock_rx(RX_REORDER, depth + 5, depth);
     assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == 0);
     assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == 1);
     assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == 4);
     assert(g_rx_stats.packets == 6 && g_rx_stats.errors == 10);
-    run_mock_rx(RX_QUIET_EXIT, 4, 4);
-    run_mock_rx(RX_RELINK, 9, 8);
-    assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == 4);
+    run_mock_rx(RX_QUIET_EXIT, depth, depth);
+    run_mock_rx(RX_RELINK, 2 * depth + 1, 2 * depth);
+    assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == depth);
     assert(read(sockets[1], frame, sizeof(frame)) < 0 && errno == EAGAIN);
     assert(g_rx_stats.packets == 7 && g_rx_stats.errors == 10);
+    alarm(5);
+    run_mock_rx(RX_WRAP, 4 * depth, depth);
+    alarm(0);
+    for (unsigned i = 0; i < 3 * depth; i++)
+        assert(read(sockets[1], frame, sizeof(frame)) == 14 && frame[0] == i);
+    assert(read(sockets[1], frame, sizeof(frame)) < 0 && errno == EAGAIN);
     test_rx_recovery(sockets[1]);
     // An attempted recovery that cannot drain must terminate without slot reuse.
     uint64_t failures = g_rx_usb_error, errors = g_rx_stats.errors;
-    run_mock_rx(RX_NO_CALLBACK, 4, 0);
+    run_mock_rx(RX_NO_CALLBACK, depth, 0);
     assert(!mock_rx.checks && g_rx_usb_error == failures + 1 && g_rx_stats.errors == errors + 1);
     close(sockets[0]);
     g_bpf_fd = -1;
@@ -850,6 +865,27 @@ static void test_rx_batch(void) {
     g_bpf_fd = -1;
 }
 
+static void test_rx_padding(void) {
+    // Compare the entire BPF record against a separately zeroed reference.
+    // Poison the reusable storage so a missed padding byte is observable.
+    struct rx_batch batch;
+    struct rx_counts counts = {0};
+    uint8_t payload[MAX_FRAME_SIZE], expected[sizeof(struct bpf_hdr) + MAX_FRAME_SIZE + BPF_ALIGNMENT];
+    g_bpf_batch = true;
+    for (size_t length = 14; length <= MAX_FRAME_SIZE; length++) {
+        uint8_t tag = (uint8_t)(length % 251 + 1);
+        memset(payload, tag, length);
+        memset(expected, 0, sizeof(expected));
+        size_t bytes = append_bpf(expected, length, tag);
+        memset(batch.data, 0xa5, sizeof(expected));
+        batch.length = batch.frames = 0;
+        assert(deliver_rx_frame(&batch, &counts, payload, length) == 0);
+        assert(batch.frames == 1 && batch.length == bytes && !memcmp(batch.data, expected, bytes));
+        assert(batch.data[bytes] == 0xa5);
+    }
+    g_bpf_batch = false;
+}
+
 static void test_rx_diagnostics(void) {
     // Use the same callback clock for out-of-order completions. Aborts and
     // empty USB transfers do not become the previous data callback.
@@ -907,10 +943,55 @@ static void test_rx_diagnostics(void) {
                         "max-usb-bytes=32 max-callback-gap-us=0\n"));
 }
 
+static void test_rx_pairs(void) {
+    struct stats_cursor cursor = {.start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC)};
+    FILE *log = tmpfile();
+    assert(log);
+    log_stats_if_changed(&cursor, log);
+    long start = ftell(log);
+    assert(start >= 0);
+    mach_timebase_info_data_t scale;
+    assert(mach_timebase_info(&scale) == KERN_SUCCESS);
+    uint64_t unit = (100000ULL * scale.denom + scale.numer - 1) / scale.numer;
+    uint8_t good[24] = {0}, drop[32] = {0};
+    put_le32(good + 16, 16 << 16);
+    put_le32(good + 20, (16 << 16) | 1);
+    put_le32(drop + 24, 0x80000000u | (18 << 16));
+    put_le32(drop + 28, (24 << 16) | 1);
+    g_bpf_fd = CAPTURE_FD;
+    injections = 0;
+    assert(forward_rx_packets(good, sizeof(good), unit) == 0);
+    assert(forward_rx_packets(drop, sizeof(drop), 2 * unit) == 0);
+    assert(forward_rx_packets(drop, sizeof(drop), 7 * unit) == 0); // No duplicate reference.
+    assert(forward_rx_packets(good, sizeof(good), 3 * unit) == 0);
+    assert(forward_rx_packets(drop, sizeof(drop), 4 * unit) == 0);
+    log_stats_if_changed(&cursor, log);
+    injections = 0;
+    assert(forward_rx_packets(good, sizeof(good), unit) == 0);
+    assert(forward_rx_packets(good, 0, 0) == 0); // ZLP breaks adjacency.
+    assert(forward_rx_packets(drop, sizeof(drop), unit) == 0);
+    assert(forward_rx_packets(good, sizeof(good), 0) == 0); // First callback has no gap.
+    assert(forward_rx_packets(drop, sizeof(drop), unit) == 0);
+    log_stats_if_changed(&cursor, log);
+    g_bpf_fd = -1;
+    assert(fseek(log, start, SEEK_SET) == 0);
+    char text[2048] = {0};
+    assert(fread(text, 1, sizeof(text) - 1, log) && feof(log));
+    fclose(log);
+    const char *pair = strstr(text, "[RX-PAIR] at=");
+    assert(pair && !strstr(pair + 1, "[RX-PAIR]"));
+    assert(strstr(pair, " pairs=2 avg-clean-bytes=24 avg-drop-bytes=32 "
+                        "avg-clean-gap-us=200 avg-drop-gap-us=300\n"));
+}
+
 static void *publish_test_drops(void *arg) {
     (void)arg;
     const struct rx_counts counts = {.errors = 4, .small = 1, .medium = 2, .large = 1};
-    for (int i = 0; i < 120000; i++) publish_rx_errors(&counts, 1208, 0);
+    for (int i = 0; i < 120000; i++) {
+        g_previous_rx = (struct rx_sample){.bytes = 72, .gap_ticks = 1};
+        publish_rx_errors(&counts, 1208, 2);
+    }
+    g_previous_rx.bytes = 0;
     return NULL;
 }
 
@@ -931,11 +1012,11 @@ static void test_concurrent_reports(void) {
     log_stats_if_changed(&cursor, log);
     assert(fseek(log, start, SEEK_SET) == 0);
     char line[512];
-    unsigned total = 0, pending = 0;
+    unsigned total = 0, pending = 0, pending_pairs = 0;
     while (fgets(line, sizeof(line), log)) {
         if (!strncmp(line, "[DELTA]", 7)) {
             const char *field = strstr(line, " RX-drop=");
-            assert(!pending && field && sscanf(field, " RX-drop=%u", &pending) == 1);
+            assert(!pending && !pending_pairs && field && sscanf(field, " RX-drop=%u", &pending) == 1);
         } else if (!strncmp(line, "[RX-DROP]", 9)) {
             const char *field = strstr(line, " len-le64=");
             unsigned s, m, l, batches;
@@ -945,9 +1026,16 @@ static void test_concurrent_reports(void) {
             assert(pending == s + m + l);
             total += pending;
             pending = 0;
+            pending_pairs = batches;
+        } else if (!strncmp(line, "[RX-PAIR]", 9)) {
+            const char *field = strstr(line, " pairs=");
+            unsigned pairs;
+            assert(field && sscanf(field, " pairs=%u", &pairs) == 1 && pairs && pairs == pending_pairs);
+            assert(strstr(field, " avg-clean-bytes=72 avg-drop-bytes=1208 "));
+            pending_pairs = 0;
         }
     }
-    assert(!pending && total == 480000 && !ferror(log));
+    assert(!pending && !pending_pairs && total == 480000 && !ferror(log));
     fclose(log);
 }
 
@@ -994,7 +1082,9 @@ int main(void) {
     test_bpf();
     test_bpf_mode();
     test_rx_batch();
+    test_rx_padding();
     test_rx_diagnostics();
+    test_rx_pairs();
     test_concurrent_reports();
     puts("Link modes, USB framing and batching, async RX order, pipe recovery, teardown, error classification, and BPF bounds passed.");
     return 0;
