@@ -19,6 +19,7 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <libkern/OSByteOrder.h>
+#include <mach/mach_time.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -108,7 +109,9 @@
 #define BPF_BUF_SIZE            262144
 #define BPF_RX_BATCH_SIZE       16384
 
-static volatile sig_atomic_t g_running = 1;
+// The signal handler, session owner and RX recovery path share the stop flag.
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "Signal handler requires lock-free stop flag");
+static atomic_bool g_running = true;
 static int g_wakeup_fd[2] = {-1, -1};
 static atomic_bool g_session_active;
 static atomic_bool g_link_ready;
@@ -129,8 +132,15 @@ struct io_stats {
 };
 _Alignas(128) static struct io_stats g_rx_stats;
 _Alignas(128) static struct io_stats g_tx_stats;
-static atomic_uint_fast64_t g_rx_crc, g_rx_dropped, g_rx_bad_length;
+static atomic_uint_fast64_t g_rx_crc, g_rx_bad_length;
 static atomic_uint_fast64_t g_rx_bpf_busy, g_rx_bpf_error, g_rx_usb_error, g_rx_forward_error;
+
+static void log_timestamp(char at[32]) {
+    time_t now = time(NULL);
+    struct tm local;
+    if (!localtime_r(&now, &local) || !strftime(at, 32, "%Y-%m-%dT%H:%M:%S%z", &local))
+        strlcpy(at, "unknown", 32);
+}
 
 static void sig_handler(int sig) {
     (void)sig;
@@ -331,9 +341,39 @@ static int open_bpf_on_interface(const char *ifname, bool allow_batch) {
     return fd;
 }
 
+// The RX thread publishes a whole transfer's drop details together. Neither
+// successful transfers nor per-frame processing acquire the reporting lock.
+struct drop_window {
+    uint64_t small, medium, large, batches;
+    uint64_t max_gap_ticks;
+    size_t max_usb_bytes;
+};
+static pthread_mutex_t g_drop_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct drop_window g_drops;
+static uint64_t g_rx_dropped;
+
 struct rx_counts {
     size_t packets, errors, writes;
+    unsigned small, medium, large;
 };
+
+static void publish_rx_errors(const struct rx_counts *counts, size_t bytes, uint64_t gap_ticks) {
+    unsigned dropped = counts->small + counts->medium + counts->large;
+    if (!dropped) {
+        g_rx_stats.errors += counts->errors;
+        return;
+    }
+    pthread_mutex_lock(&g_drop_lock);
+    g_rx_dropped += dropped;
+    g_drops.small += counts->small;
+    g_drops.medium += counts->medium;
+    g_drops.large += counts->large;
+    g_drops.batches++;
+    if (bytes > g_drops.max_usb_bytes) g_drops.max_usb_bytes = bytes;
+    if (gap_ticks > g_drops.max_gap_ticks) g_drops.max_gap_ticks = gap_ticks;
+    g_rx_stats.errors += counts->errors;
+    pthread_mutex_unlock(&g_drop_lock);
+}
 
 // Count a delivery only when the complete write is confirmed. A short or
 // failed batch may have reached the interface in part. Do not replay it.
@@ -402,7 +442,7 @@ static uint32_t read_le32(const uint8_t *data) {
     return OSSwapLittleToHostInt32(value);
 }
 
-static int forward_rx_packets(const uint8_t *data, size_t length) {
+static int forward_rx_packets(const uint8_t *data, size_t length, uint64_t gap_ticks) {
     if (length == 0) return 0;
     if (length < 4) return -1;
     uint32_t trailer = read_le32(data + length - 4);
@@ -425,7 +465,10 @@ static int forward_rx_packets(const uint8_t *data, size_t length) {
         if (meta & 0x20000000) {
             g_rx_crc++;
         } else if (meta & 0x80000000) {
-            g_rx_dropped++;
+            // Exclude the two-byte IP alignment prefix from Ethernet lengths.
+            if (packet_length <= 66) counts.small++;
+            else if (packet_length <= 514) counts.medium++;
+            else counts.large++;
         } else if (packet_length < 16 || packet_length > MAX_FRAME_SIZE + 2) {
             g_rx_bad_length++;
         } else {
@@ -440,7 +483,7 @@ static int forward_rx_packets(const uint8_t *data, size_t length) {
     // Deliver a valid prefix even when a later descriptor overlaps its table.
     if (flush_rx_batch(&batch, &counts) != 0) result = -1;
     if (counts.packets) atomic_fetch_add_explicit(&g_rx_stats.packets, counts.packets, memory_order_relaxed);
-    if (counts.errors) g_rx_stats.errors += counts.errors;
+    if (counts.errors) publish_rx_errors(&counts, length, gap_ticks);
     if (counts.writes) atomic_fetch_add_explicit(&g_rx_stats.writes, counts.writes, memory_order_relaxed);
     return result;
 }
@@ -467,34 +510,86 @@ struct rx_slot {
     bool pending;
     IOReturn status;
     size_t length;
+    uint64_t gap_ticks;
 };
 
 // Keep callback metadata outside the page-aligned USB buffers. The storage
 // must survive an unreturned request even after the worker stops.
 _Alignas(USB_BUFFER_ALIGNMENT) static uint8_t g_rx_data[USB_RX_DEPTH][USB_RX_BUF_SIZE];
 
+// Only the RX run loop accesses this clock. Completions can arrive out of
+// order, so carry the callback gap with the slot until its frames are parsed.
+static uint64_t g_last_rx_ticks;
+// A later read may fail while the head is still owned by IOKit. Only this
+// run loop writes or reads the pointer. Payloads always retire in order.
+static struct rx_slot *g_failed_rx;
+
 static void rx_complete(void *context, IOReturn status, void *count) {
     struct rx_slot *slot = context;
     slot->length = (uintptr_t)count;
     slot->status = status;
+    if (status != kIOReturnSuccess) {
+        if (status != kIOReturnTimeout && status != kIOUSBTransactionTimeout) g_failed_rx = slot;
+    } else if (slot->length) {
+        uint64_t now = mach_absolute_time();
+        slot->gap_ticks = g_last_rx_ticks ? now - g_last_rx_ticks : 0;
+        g_last_rx_ticks = now;
+    }
     slot->pending = false;
 }
 
 static void rx_usb_failure(const char *operation, IOReturn status) {
-    fprintf(stderr, "[-] USB RX %s failed: 0x%08x\n", operation, status);
+    char at[32];
+    log_timestamp(at);
+    fprintf(stderr, "[-] USB RX %s failed: 0x%08x at=%s\n", operation, status, at);
     g_rx_usb_error++;
     g_rx_stats.errors++;
     g_session_active = false;
 }
 
-static bool submit_rx(struct rx_slot *slots, size_t index) {
+// Owned by the RX worker for one USB session. Only sample time and progress
+// on a fault. A successful submission alone is not evidence of forward progress.
+struct rx_recovery {
+    uint64_t started_ns, packets;
+    IOReturn fault;
+};
+
+static bool rx_can_retry(const struct rx_recovery *retry, uint64_t now, uint64_t packets) {
+    return !retry->started_ns ||
+           (now - retry->started_ns >= 5000000000ULL && packets != retry->packets);
+}
+
+static bool rx_live(void) {
+    return g_running && g_session_active && g_link_ready;
+}
+
+static void rx_transfer_error(struct rx_recovery *retry, const char *operation,
+                              IOReturn status, size_t length) {
+    if (!rx_live()) return;
+    if (!length && (status == kIOReturnNotResponding || status == kIOUSBPipeStalled)) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        uint64_t packets = g_rx_stats.packets;
+        if (rx_can_retry(retry, now, packets)) {
+            *retry = (struct rx_recovery){now, packets, status};
+            char at[32];
+            log_timestamp(at);
+            fprintf(stderr, "[RX-RECOVERY] begin=%s status=0x%08x at=%s\n", operation, status, at);
+            return;
+        }
+    }
+    rx_usb_failure(operation, status);
+}
+
+static bool submit_rx(struct rx_slot *slots, size_t index, struct rx_recovery *retry) {
     struct rx_slot *slot = &slots[index];
     if (!g_session_active || !g_link_ready) return false;
     // Allow idle reads to remain queued. Link loss and shutdown explicitly abort them.
     IOReturn kr = (*g_intf)->ReadPipeAsyncTO(g_intf, g_bulk_in, g_rx_data[index], USB_RX_BUF_SIZE,
                                              0, 0, rx_complete, slot);
     if (kr != kIOReturnSuccess) {
-        rx_usb_failure("submit", kr);
+        // This slot was already consumed and no callback will replace it.
+        *slot = (struct rx_slot){0};
+        rx_transfer_error(retry, "submit", kr, 0);
         return false;
     }
     slot->pending = true;
@@ -518,14 +613,27 @@ static void notify_rx_worker(void) {
     pthread_mutex_unlock(&g_rx_notify_lock);
 }
 
-static void receive_link(struct rx_slot *slots) {
+static void receive_link(struct rx_slot *slots, struct rx_recovery *retry) {
+    bool rearming = retry->fault != kIOReturnSuccess;
+    retry->fault = kIOReturnSuccess;
+    g_last_rx_ticks = 0;
+    g_failed_rx = NULL;
+    memset(slots, 0, sizeof(*slots) * USB_RX_DEPTH);
     for (size_t i = 0; i < USB_RX_DEPTH; i++) {
-        if (!submit_rx(slots, i)) return;
+        if (!g_running || !submit_rx(slots, i, retry)) return;
+    }
+    if (rearming && rx_live()) {
+        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - retry->started_ns;
+        fprintf(stderr, "[RX-RECOVERY] rearmed=%u elapsed-us=%llu\n", USB_RX_DEPTH, elapsed / 1000);
     }
     size_t head = 0;
     while (g_session_active && g_link_ready) {
         struct rx_slot *slot = &slots[head];
         if (slot->pending) {
+            if (g_failed_rx) {
+                rx_transfer_error(retry, "completion", g_failed_rx->status, g_failed_rx->length);
+                return;
+            }
             // USB completions and the control source both wake this wait. Avoid
             // arming a fresh timeout timer on every bulk read. Drain stays bounded.
             if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, DBL_MAX, true) == kCFRunLoopRunFinished) {
@@ -535,7 +643,8 @@ static void receive_link(struct rx_slot *slots) {
             continue;
         }
         if (slot->status == kIOReturnSuccess) {
-            if (slot->length > USB_RX_BUF_SIZE || forward_rx_packets(g_rx_data[head], slot->length) != 0) {
+            if (slot->length > USB_RX_BUF_SIZE ||
+                forward_rx_packets(g_rx_data[head], slot->length, slot->gap_ticks) != 0) {
                 fprintf(stderr, "[-] RX forwarding failed: length=%zu\n", slot->length);
                 g_rx_forward_error++;
                 g_rx_stats.errors++;
@@ -543,10 +652,10 @@ static void receive_link(struct rx_slot *slots) {
                 return;
             }
         } else if (slot->status != kIOReturnTimeout && slot->status != kIOUSBTransactionTimeout) {
-            rx_usb_failure("completion", slot->status);
+            rx_transfer_error(retry, "completion", slot->status, slot->length);
             return;
         }
-        if (!submit_rx(slots, head)) return;
+        if (!submit_rx(slots, head, retry)) return;
         head = (head + 1) % USB_RX_DEPTH;
     }
 }
@@ -558,9 +667,10 @@ static bool rx_pending(const struct rx_slot *slots) {
     return false;
 }
 
-static bool drain_rx(struct rx_slot *slots) {
+static bool drain_rx(struct rx_slot *slots, IOReturn *abort_status) {
     if (!rx_pending(slots)) return true;
     IOReturn kr = (*g_intf)->AbortPipe(g_intf, g_bulk_in);
+    *abort_status = kr;
     if (kr != kIOReturnSuccess) fprintf(stderr, "[-] Abort USB RX: 0x%08x\n", kr);
     uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     while (rx_pending(slots)) {
@@ -571,6 +681,45 @@ static bool drain_rx(struct rx_slot *slots) {
         }
     }
     return true;
+}
+
+// All old callbacks have returned. Never replay a later buffer across the
+// failed head, and never clear a healthy endpoint just for a transaction error.
+static bool recover_rx_pipe(const struct rx_slot *slots, IOReturn fault, IOReturn abort_status) {
+    bool stalled = fault == kIOUSBPipeStalled;
+    size_t discarded = 0;
+    IOReturn error = abort_status;
+    for (size_t i = 0; i < USB_RX_DEPTH; i++) {
+        IOReturn status = slots[i].status;
+        if (status == kIOReturnSuccess) {
+            discarded += slots[i].length;
+        } else if (status == kIOUSBPipeStalled || status == kIOReturnNotResponding) {
+            if (slots[i].length) error = status;
+            if (status == kIOUSBPipeStalled) stalled = true;
+        } else if (status != kIOReturnAborted && status != kIOUSBTransactionReturned &&
+                   status != kIOReturnTimeout && status != kIOUSBTransactionTimeout) {
+            error = status;
+        }
+    }
+    fprintf(stderr, "[RX-RECOVERY] discarded-usb-bytes=%zu\n", discarded);
+    if (!rx_live()) return false;
+    if (error != kIOReturnSuccess) {
+        rx_usb_failure("recovery drain", error);
+        return false;
+    }
+    IOReturn kr = (*g_intf)->GetPipeStatus(g_intf, g_bulk_in);
+    if (!rx_live()) return false;
+    if (kr == kIOUSBPipeStalled || (kr == kIOReturnSuccess && stalled)) {
+        kr = (*g_intf)->ClearPipeStallBothEnds(g_intf, g_bulk_in);
+        if (!rx_live()) return false;
+        if (kr == kIOReturnSuccess) kr = (*g_intf)->GetPipeStatus(g_intf, g_bulk_in);
+        if (!rx_live()) return false;
+    }
+    if (kr != kIOReturnSuccess) {
+        rx_usb_failure("pipe recovery", kr);
+        return false;
+    }
+    return rx_live();
 }
 
 static void *rx_worker_thread(void *arg) {
@@ -598,16 +747,24 @@ static void *rx_worker_thread(void *arg) {
     g_rx_loop = loop;
     g_rx_control = control;
     pthread_mutex_unlock(&g_rx_notify_lock);
+    struct rx_recovery retry = {0};
     bool drained = true;
-    while (g_session_active) {
+    while (g_running && g_session_active) {
         if (!g_link_ready) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 10.0, true);
             continue;
         }
         g_rx_busy = true;
-        // Recheck both flags inside submit_rx after publishing busy.
-        receive_link(slots);
-        drained = drain_rx(slots);
+        // Keep busy published across drain, pipe repair and resubmission.
+        // A link transition must wait for the old queue to relinquish its slots.
+        retry.fault = kIOReturnSuccess;
+        IOReturn abort_status;
+        do {
+            receive_link(slots, &retry);
+            abort_status = kIOReturnSuccess;
+            drained = drain_rx(slots, &abort_status);
+        } while (drained && retry.fault != kIOReturnSuccess &&
+                 recover_rx_pipe(slots, retry.fault, abort_status));
         g_rx_busy = false;
         if (!drained) break;
     }
@@ -647,7 +804,10 @@ static bool flush_tx_batch(struct tx_batch *batch) {
     IOReturn kr = (*g_intf)->WritePipeTO(g_intf, g_bulk_out, batch->data, (UInt32)batch->length, 100, 500);
     if (kr != kIOReturnSuccess) {
         if (g_session_active && g_link_ready) {
-            fprintf(stderr, "[-] USB TX failed: 0x%08x (%zu frames); restarting session\n", kr, batch->frames);
+            char at[32];
+            log_timestamp(at);
+            fprintf(stderr, "[-] USB TX failed: 0x%08x (%zu frames); restarting session at=%s\n",
+                    kr, batch->frames, at);
             g_tx_stats.errors++;
             g_session_active = false;
         }
@@ -789,6 +949,23 @@ static void wait_wakeup(int timeout_ms) {
     }
     struct pollfd pfd = { .fd = g_wakeup_fd[0], .events = POLLIN };
     if (poll(&pfd, 1, timeout_ms) > 0) drain_wakeup();
+}
+
+// Only the first attempt and the steady one-second retries may request
+// exclusive access. Fast probes just check whether the other client let go.
+struct open_retry {
+    unsigned step;
+    bool probe;
+};
+
+static int open_retry_delay(struct open_retry *retry, IOReturn error, bool hotplug) {
+    static const int delays[] = {50, 100, 200, 500};
+    if (error != kIOReturnExclusiveAccess) {
+        *retry = (struct open_retry){0};
+        return error == kIOReturnSuccess && hotplug ? -1 : 1000;
+    }
+    retry->probe = retry->step < sizeof(delays) / sizeof(delays[0]);
+    return retry->probe ? delays[retry->step++] : 1000;
 }
 
 static IOUSBInterfaceInterface550 **claim_interface(void) {
@@ -1049,22 +1226,54 @@ done:
     return result;
 }
 
-static void log_stats_if_changed(uint64_t *last_total) {
-    uint64_t rx = g_rx_stats.packets, tx = g_tx_stats.packets;
-    uint64_t rx_err = g_rx_stats.errors, tx_err = g_tx_stats.errors;
-    uint64_t total = rx + tx + rx_err + tx_err;
-    if (total != *last_total) {
-        printf("[STATS] RX=%llu TX=%llu RX-errors=%llu TX-errors=%llu\n",
-               (unsigned long long)rx, (unsigned long long)tx,
-               (unsigned long long)rx_err, (unsigned long long)tx_err);
-        printf("[STATS] TX-writes=%llu RX-crc=%llu RX-drop=%llu RX-size=%llu "
-               "BPF-busy=%llu BPF-error=%llu USB-RX-fail=%llu RX-forward-fail=%llu\n",
-               (unsigned long long)g_tx_stats.writes, (unsigned long long)g_rx_crc,
-               (unsigned long long)g_rx_dropped, (unsigned long long)g_rx_bad_length,
-               (unsigned long long)g_rx_bpf_busy, (unsigned long long)g_rx_bpf_error,
-               (unsigned long long)g_rx_usb_error, (unsigned long long)g_rx_forward_error);
-        printf("[STATS] BPF-writes=%llu\n", (unsigned long long)g_rx_stats.writes);
-        *last_total = total;
+// Process counters survive reconnects. Start each session's first interval
+// at worker startup, excluding time spent waiting for a missing adapter.
+struct stats_cursor {
+    uint64_t rx, tx, rx_errors, tx_errors, start_ns;
+};
+
+static void log_stats_if_changed(struct stats_cursor *prev, FILE *out) {
+    struct stats_cursor now = {
+        .rx = g_rx_stats.packets, .tx = g_tx_stats.packets,
+        .tx_errors = g_tx_stats.errors, .start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+    };
+    pthread_mutex_lock(&g_drop_lock);
+    now.rx_errors = g_rx_stats.errors;
+    uint64_t total_dropped = g_rx_dropped;
+    struct drop_window drops = g_drops;
+    g_drops = (struct drop_window){0};
+    pthread_mutex_unlock(&g_drop_lock);
+
+    struct stats_cursor old = *prev;
+    *prev = now;
+    if (now.rx == old.rx && now.tx == old.tx && now.rx_errors == old.rx_errors &&
+        now.tx_errors == old.tx_errors && !drops.batches) return;
+
+    char at[32];
+    log_timestamp(at);
+    fprintf(out, "[STATS] RX=%llu TX=%llu RX-errors=%llu TX-errors=%llu\n",
+                 now.rx, now.tx, now.rx_errors, now.tx_errors);
+    fprintf(out, "[STATS] TX-writes=%llu RX-crc=%llu RX-drop=%llu RX-size=%llu "
+                 "BPF-busy=%llu BPF-error=%llu USB-RX-fail=%llu RX-forward-fail=%llu\n",
+                 (unsigned long long)g_tx_stats.writes, (unsigned long long)g_rx_crc,
+                 total_dropped, (unsigned long long)g_rx_bad_length,
+                 (unsigned long long)g_rx_bpf_busy, (unsigned long long)g_rx_bpf_error,
+                 (unsigned long long)g_rx_usb_error, (unsigned long long)g_rx_forward_error);
+    fprintf(out, "[STATS] BPF-writes=%llu\n", (unsigned long long)g_rx_stats.writes);
+    fprintf(out, "[DELTA] at=%s interval-ms=%llu RX=%llu TX=%llu RX-errors=%llu TX-errors=%llu RX-drop=%llu\n",
+                 at, (now.start_ns - old.start_ns) / 1000000, now.rx - old.rx, now.tx - old.tx,
+                 now.rx_errors - old.rx_errors, now.tx_errors - old.tx_errors,
+                 drops.small + drops.medium + drops.large);
+    if (drops.batches) {
+        // Keep timebase conversion off the USB completion path.
+        mach_timebase_info_data_t scale;
+        int64_t gap_us = -1;
+        if (mach_timebase_info(&scale) == KERN_SUCCESS)
+            gap_us = (int64_t)((__uint128_t)drops.max_gap_ticks * scale.numer / scale.denom / 1000);
+        fprintf(out, "[RX-DROP] at=%s len-le64=%llu len-65-512=%llu len-gt512=%llu "
+                     "batches=%llu max-usb-bytes=%zu max-callback-gap-us=%lld\n",
+                     at, drops.small, drops.medium, drops.large, drops.batches,
+                     drops.max_usb_bytes, gap_us);
     }
 }
 
@@ -1159,23 +1368,28 @@ int main(int argc, char **argv) {
     printf("[*] Experimental AX88179 userspace driver; routing and DNS are managed by macOS.\n");
     bool waiting_logged = false, init_failed_logged = false;
     IOReturn last_open_error = KERN_SUCCESS;
-    uint64_t last_stats_total = 0;
+    struct stats_cursor cursor = {0};
     while (g_running) {
         IOReturn open_error = KERN_SUCCESS;
+        struct open_retry retry = {0};
         while (g_running) {
             drain_wakeup();
             if (!g_running) break;
-            g_dev = find_and_open_device(true, &open_error);
+            g_dev = find_and_open_device(!retry.probe, &open_error);
             if (g_dev) break;
+            int delay = open_retry_delay(&retry, open_error, hotplug_armed);
             if (open_error != KERN_SUCCESS && open_error != last_open_error) {
-                fprintf(stderr, "[-] Cannot open AX88179 USB device: 0x%08x; retrying.\n", open_error);
-                last_open_error = open_error;
+                char at[32];
+                log_timestamp(at);
+                fprintf(stderr, "[-] Cannot open AX88179 USB device: 0x%08x; retry-ms=%d at=%s\n",
+                        open_error, delay, at);
             }
+            last_open_error = open_error;
             if (!waiting_logged) {
                 printf("[*] Waiting for AX88179 USB adapter...\n");
                 waiting_logged = true;
             }
-            wait_wakeup(open_error != KERN_SUCCESS || !hotplug_armed ? 1000 : -1);
+            wait_wakeup(delay);
         }
         if (!g_running) break;
         last_open_error = KERN_SUCCESS;
@@ -1198,12 +1412,15 @@ int main(int argc, char **argv) {
         snprintf(address, sizeof(address), "%02x:%02x:%02x:%02x:%02x:%02x",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
         if (run_ifconfig("feth0", "ether", address) != 0) goto end_session;
-        printf("[+] MAC %s; bulk IN=%u OUT=%u max-packet=%u\n", address, g_bulk_in, g_bulk_out, g_max_packet);
+        char at[32];
+        log_timestamp(at);
+        printf("[+] USB bulk IN=%u OUT=%u max-packet=%u at=%s\n", g_bulk_in, g_bulk_out, g_max_packet, at);
         if (pipe(tx_stop) < 0 || fcntl(tx_stop[0], F_SETFD, FD_CLOEXEC) < 0 ||
             fcntl(tx_stop[1], F_SETFD, FD_CLOEXEC) < 0) {
             perror("[-] TX stop pipe");
             goto end_session;
         }
+        cursor.start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         g_session_active = true;
         int rc = pthread_create(&rx_thread, NULL, rx_worker_thread, NULL);
         if (rc) { fprintf(stderr, "[-] RX thread: %s\n", strerror(rc)); goto end_session; }
@@ -1238,17 +1455,19 @@ int main(int argc, char **argv) {
                     if (program_link(physr) != 0 || set_link_ready(true) != 0) break;
                     if (run_ifconfig("feth0", "peer", "feth1") != 0) { g_link_ready = false; break; }
                     peered = true;
-                    printf("[LINK] %s Mbps %s-duplex%s\n",
+                    log_timestamp(at);
+                    printf("[LINK] %s Mbps %s-duplex%s at=%s\n",
                            (mode & AX_MEDIUM_GIGAMODE) ? "1000" : (mode & AX_MEDIUM_PS) ? "100" : "10",
                            (mode & AX_MEDIUM_FULL_DUPLEX) ? "full" : "half",
-                           bounced ? " (reconnected)" : "");
+                           bounced ? " (reconnected)" : "", at);
                 } else {
                     if (ax_write_word(AX_ACCESS_MAC, AX_MEDIUM_STATUS_MODE, 2, 0) != 0) break;
-                    printf("[LINK] No carrier; virtual Ethernet disconnected.\n");
+                    log_timestamp(at);
+                    printf("[LINK] No carrier; virtual Ethernet disconnected. at=%s\n", at);
                 }
                 previous_mode = mode;
             }
-            if (++tick % 60 == 0) log_stats_if_changed(&last_stats_total);
+            if (++tick % 60 == 0) log_stats_if_changed(&cursor, stdout);
             wait_wakeup(1000);
         }
 end_session:
@@ -1262,7 +1481,7 @@ end_session:
         if (rx_started) pthread_join(rx_thread, &undrained_rx);
         if (tx_started) pthread_join(tx_thread, NULL);
         if (tx_stop[0] >= 0) close(tx_stop[0]);
-        if (rx_started) log_stats_if_changed(&last_stats_total);
+        if (rx_started) log_stats_if_changed(&cursor, stdout);
         if (tx_started) {
             struct bpf_stat stats;
             if (ioctl(g_bpf_fd, BIOCGSTATS, &stats) == 0)

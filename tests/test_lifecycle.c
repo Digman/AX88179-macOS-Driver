@@ -43,7 +43,7 @@ static int read_wake(const char *name, void *value, size_t *size, void *input, s
 #undef waitpid
 
 // The launcher's signal mask survives fork/exec. Send real signals across processes.
-static int stop_child(int signo, bool blocked) {
+static int stop_child(int signo, bool blocked, int wait_ms) {
     int ready[2], status;
     sigset_t mask, original;
     sigemptyset(&mask);
@@ -65,7 +65,7 @@ static int stop_child(int signo, bool blocked) {
         assert(pthread_sigmask(SIG_BLOCK, NULL, &mask) == 0 && sigismember(&mask, SIGUSR1));
         assert(write(ready[1], "1", 1) == 1);
         close(ready[1]);
-        wait_wakeup(1000);
+        wait_wakeup(wait_ms);
         _exit(g_running ? 10 : 0);
     }
     assert(pthread_sigmask(SIG_SETMASK, &original, NULL) == 0);
@@ -78,12 +78,32 @@ static int stop_child(int signo, bool blocked) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+static void test_open_retry(void) {
+    struct open_retry retry = {0};
+    const int delays[] = {50, 100, 200, 500, 1000, 1000, 1000};
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        assert(open_retry_delay(&retry, kIOReturnExclusiveAccess, true) == delays[i]);
+        assert(retry.probe == (delays[i] < 1000));
+    }
+    // SIGTERM must interrupt the fast-probe wait even with an inherited signal mask.
+    struct open_retry fast = {.step = 3};
+    int delay = open_retry_delay(&fast, kIOReturnExclusiveAccess, true);
+    assert(fast.probe && delay == 500 && stop_child(SIGTERM, true, delay) == 0);
+    // No matching device: reset contention and wait for a hotplug notification.
+    assert(open_retry_delay(&retry, kIOReturnSuccess, true) == -1 && !retry.probe);
+    assert(open_retry_delay(&retry, kIOReturnExclusiveAccess, true) == 50 && retry.probe);
+    assert(open_retry_delay(&retry, kIOReturnNotReady, true) == 1000 && !retry.probe);
+    assert(open_retry_delay(&retry, kIOReturnSuccess, false) == 1000);
+    assert(open_retry_delay(&retry, kIOReturnExclusiveAccess, false) == 50);
+}
+
 int main(void) {
+    test_open_retry();
     int failures = 0;
     const int stop_signals[] = {SIGTERM, SIGINT, SIGHUP};
     for (int i = 0; i < 3; i++) {
-        int normal = stop_child(stop_signals[i], false);
-        int masked = stop_child(stop_signals[i], true);
+        int normal = stop_child(stop_signals[i], false, 1000);
+        int masked = stop_child(stop_signals[i], true, 1000);
         printf("signal %d: unmasked exit=%d, inherited blocked exit=%d\n", stop_signals[i], normal, masked);
         if (normal || masked) failures++;
     }
