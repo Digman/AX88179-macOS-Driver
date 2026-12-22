@@ -1,0 +1,22 @@
+# Compiled binaries
+ax88179_driver
+tools/dump_mii
+tests/test_driver
+tests/test_lifecycle
+tests/test_network
+tests/test_diagnostic
+tests/test_usb
+/dist/
+*.o
+
+# macOS metadata
+.DS_Store
+*.dSYM/
+.AppleDouble
+.LSOverride
+
+# Editor & IDE files
+.vscode/
+.idea/
+*.swp
+*~
