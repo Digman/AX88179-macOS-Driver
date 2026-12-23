@@ -26,6 +26,7 @@
 #include <sys/time.h>
 #include <net/if.h>
 #include <net/bpf.h>
+#include <netinet/bootp.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -140,6 +141,7 @@ struct io_stats {
 };
 _Alignas(128) static struct io_stats g_rx_stats;
 _Alignas(128) static struct io_stats g_tx_stats;
+static atomic_uint_fast64_t g_dhcp_batches;
 static atomic_uint_fast64_t g_rx_crc, g_rx_bad_length;
 static atomic_uint_fast64_t g_rx_bpf_busy, g_rx_bpf_error, g_rx_usb_error, g_rx_forward_error;
 
@@ -913,7 +915,44 @@ static int set_link_ready(bool ready) {
 struct tx_batch {
     uint8_t data[USB_TX_BATCH_SIZE];
     size_t length, frames;
+    bool dhcp;
 };
+
+static uint16_t read_be16(const uint8_t *p) {
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+// Observe only untagged IPv4 acquisition broadcasts. Never use an ordinary
+// unicast renewal, DHCPINFORM, or a fragment as grounds for dropping the link.
+static bool dhcp_acquisition(const uint8_t *frame, size_t length) {
+    enum { ETHER = 14, UDP = 8, COOKIE = offsetof(struct bootp, bp_vend) };
+    if (length < ETHER + 20 + UDP + COOKIE + 4 || memcmp(frame, "\xff\xff\xff\xff\xff\xff", 6) ||
+        read_be16(frame + 12) != 0x0800) return false;
+    const uint8_t *ip = frame + ETHER;
+    size_t ihl = (ip[0] & 15) * 4, total = read_be16(ip + 2);
+    if (ip[0] >> 4 != 4 || ihl < 20 || total > length - ETHER || total < ihl + UDP + COOKIE + 4 ||
+        ip[9] != IPPROTO_UDP || (read_be16(ip + 6) & (IP_MF | IP_OFFMASK)) ||
+        memcmp(ip + 12, "\0\0\0\0\xff\xff\xff\xff", 8)) return false;
+    const uint8_t *udp = ip + ihl;
+    if (read_be16(udp) != IPPORT_BOOTPC || read_be16(udp + 2) != IPPORT_BOOTPS ||
+        read_be16(udp + 4) != total - ihl) return false;
+    const uint8_t *bootp = udp + UDP;
+    if (bootp[0] != BOOTREQUEST || memcmp(bootp + COOKIE, "\x63\x82\x53\x63", 4)) return false;
+
+    // DHCP option 53 identifies DISCOVER (1) or REQUEST (3). Bound each
+    // option by the datagram, excluding any Ethernet padding.
+    const uint8_t *end = ip + total;
+    for (const uint8_t *p = bootp + COOKIE + 4; p < end;) {
+        uint8_t code = *p++;
+        if (!code) continue;
+        if (code == 255 || p == end) break;
+        uint8_t n = *p++;
+        if (n > end - p) return false;
+        if (code == 53) return n == 1 && (*p == 1 || *p == 3);
+        p += n;
+    }
+    return false;
+}
 
 // A failed bulk write may already have sent part of the buffer. Never replay it.
 static bool flush_tx_batch(struct tx_batch *batch) {
@@ -933,6 +972,8 @@ static bool flush_tx_batch(struct tx_batch *batch) {
         return false;
     }
     atomic_fetch_add_explicit(&g_tx_stats.packets, batch->frames, memory_order_relaxed);
+    if (batch->dhcp) atomic_fetch_add_explicit(&g_dhcp_batches, 1, memory_order_relaxed);
+    batch->dhcp = false;
     batch->length = batch->frames = 0;
     return true;
 }
@@ -941,6 +982,7 @@ static bool flush_tx_batch(struct tx_batch *batch) {
 // tested single-frame padding path. Never wait for another BPF read to fill a batch.
 static void transmit_bpf_records(const uint8_t *data, size_t length, struct tx_batch *batch) {
     batch->length = batch->frames = 0;
+    batch->dhcp = false;
     size_t offset = 0;
     while (offset < length && g_session_active && g_link_ready) {
         const uint8_t *frame;
@@ -965,6 +1007,7 @@ static void transmit_bpf_records(const uint8_t *data, size_t length, struct tx_b
             if (!flush_tx_batch(batch)) return;
             start = 0;
         }
+        if (frame[0] == 0xff && dhcp_acquisition(frame, frame_length)) batch->dhcp = true;
         uint8_t *dest = batch->data + start;
         uint32_t header[2] = {OSSwapHostToLittleInt32((uint32_t)payload),
                               OSSwapHostToLittleInt32(standalone ? 0x80008000 : 0)};
@@ -1091,6 +1134,7 @@ static int open_retry_delay(struct open_retry *retry, IOReturn error, bool hotpl
 struct session_retry {
     uint64_t registry_id, deadline;
     unsigned step;
+    bool dhcp_retried;
 };
 
 // Hotplug notifications match by VID/PID. An unrelated notification must
@@ -1110,8 +1154,53 @@ static int session_retry_delay(struct session_retry *retry, bool rx_failed, uint
     return delay;
 }
 
-static bool session_stable(uint64_t elapsed_ns, uint64_t baseline, uint64_t packets) {
-    return elapsed_ns >= 60000000000ULL && packets != baseline;
+static bool session_stable(struct session_retry *retry, uint64_t elapsed_ns, uint64_t baseline, uint64_t packets) {
+    if (!retry->step || elapsed_ns < 60000000000ULL || packets == baseline) return false;
+    retry->step = 0;
+    retry->dhcp_retried = false;
+    return true;
+}
+
+// The session owner samples successful USB writes and delivered frames on
+// existing PHY polls. This also works when two wakes share kern.waketime.
+struct dhcp_watch {
+    uint64_t packets, batches, attempts[3];
+    unsigned observations;
+};
+
+static bool retry_dhcp_stall(struct session_retry *retry, struct dhcp_watch *watch, uint64_t now) {
+    if (retry->dhcp_retried || !rx_live()) return false;
+    uint64_t batches = g_dhcp_batches, packets = g_rx_stats.packets;
+    if (packets != watch->packets) {
+        *watch = (struct dhcp_watch){.packets = packets, .batches = batches};
+        return false;
+    }
+    uint64_t *times = watch->attempts;
+    // Once three polls span 15s, allow 3s for a reply even if the oldest
+    // sample expires during that grace period. More TX cannot extend it.
+    if (watch->observations < 3 || times[2] - times[0] < 15000000000ULL) {
+        while (watch->observations && now - times[0] > 60000000000ULL) {
+            watch->observations--;
+            memmove(times, times + 1, watch->observations * sizeof(*times));
+        }
+        if (batches != watch->batches) {
+            watch->batches = batches;
+            // Until the span is met, retain the earliest observation and
+            // the two newest. If the first expires, only two more are needed.
+            if (watch->observations == 3) {
+                times[1] = times[2];
+                watch->observations--;
+            }
+            times[watch->observations++] = now;
+        }
+        return false;
+    }
+    if (now - times[2] < 3000000000ULL) return false;
+    // Recheck before committing to teardown. A silent DHCP server alone must
+    // not keep a device bouncing across sessions.
+    if (batches != g_dhcp_batches || packets != g_rx_stats.packets || !rx_live()) return false;
+    retry->dhcp_retried = true;
+    return true;
 }
 
 // No timer on the normal path. Count from the first PHY poll that observed
@@ -1248,9 +1337,10 @@ static int program_link(uint16_t physr) {
         else if (usb_status & AX_USB_HS) queue = 1;
     } else if ((physr & GMII_PHY_PHYSR_SMASK) == GMII_PHY_PHYSR_100 && (usb_status & (AX_USB_SS | AX_USB_HS))) queue = 2;
     if (ax_write_cmd(AX_ACCESS_MAC, AX_RX_BULKIN_QCTRL, 5, 5, queues[queue]) != 0) return -1;
-    printf("[USB] RX queue=%u status=0x%02x timer=%u size=%u ifg=%u\n",
+    printf("[USB] RX queue=%u status=0x%02x timer=%u size=%u ifg=%u bus=%s\n",
            queue, usb_status, queues[queue][1] | (queues[queue][2] << 8),
-           queues[queue][3], queues[queue][4]);
+           queues[queue][3], queues[queue][4],
+           usb_status & AX_USB_SS ? "SuperSpeed" : usb_status & AX_USB_HS ? "HighSpeed" : "other");
     return ax_write_word(AX_ACCESS_MAC, AX_MEDIUM_STATUS_MODE, 2, medium_for_link(physr));
 }
 
@@ -1634,7 +1724,8 @@ int main(int argc, char **argv) {
         last_open_error = KERN_SUCCESS;
         uint64_t usb_before = g_rx_usb_error, forward_before = g_rx_forward_error, bpf_before = g_rx_bpf_error;
         uint64_t probe_since = 0, up_since = 0, up_packets = 0;
-        bool reconnected = false, probe_failed = false;
+        bool reconnected = false, probe_failed = false, dhcp_failed = false;
+        struct dhcp_watch watch = {0};
         uint8_t mac[6];
         pthread_t rx_thread, tx_thread;
         int tx_stop[2] = {-1, -1};
@@ -1700,6 +1791,7 @@ int main(int argc, char **argv) {
                 reconnected = bounced;
                 g_rx_probe = link && recovery.step ? PROBE_ARMING : PROBE_OFF;
                 if (link) {
+                    watch = (struct dhcp_watch){.packets = g_rx_stats.packets, .batches = g_dhcp_batches};
                     if (program_link(physr) != 0 || set_link_ready(true) != 0) break;
                     if (recovery.step) {
                         log_timestamp(at);
@@ -1736,10 +1828,13 @@ int main(int argc, char **argv) {
                 }
             }
             if (peered && recovery.step && rx_live() &&
-                session_stable(clock_gettime_nsec_np(CLOCK_MONOTONIC) - up_since, up_packets, g_rx_stats.packets)) {
-                recovery.step = 0;
+                session_stable(&recovery, clock_gettime_nsec_np(CLOCK_MONOTONIC) - up_since, up_packets, g_rx_stats.packets)) {
                 log_timestamp(at);
                 printf("[RX-BACKOFF] stable at=%s\n", at);
+            }
+            if (peered && retry_dhcp_stall(&recovery, &watch, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))) {
+                dhcp_failed = true;
+                break;
             }
             if (++tick % 60 == 0) log_stats_if_changed(&cursor, stdout);
             wait_wakeup(1000);
@@ -1786,13 +1881,14 @@ end_session:
             // already has a separate fallback and is not a USB format fault.
             bool usb_failed = g_rx_usb_error != usb_before;
             bool format_failed = g_rx_forward_error != forward_before && g_rx_bpf_error == bpf_before;
-            int delay = session_retry_delay(&recovery, usb_failed || format_failed || probe_failed,
+            int delay = session_retry_delay(&recovery, usb_failed || format_failed || probe_failed || dhcp_failed,
                                             clock_gettime_nsec_np(CLOCK_MONOTONIC));
             if (recovery.step) {
                 log_timestamp(at);
+                const char *cause = usb_failed ? "usb" : format_failed ? "format" : probe_failed ? "probe" :
+                                    dhcp_failed ? "dhcp-no-rx" : "other";
                 fprintf(stderr, "[RX-BACKOFF] cause=%s step=%u retry-ms=%d at=%s\n",
-                        usb_failed ? "usb" : format_failed ? "format" : probe_failed ? "probe" : "other",
-                        recovery.step, delay, at);
+                        cause, recovery.step, delay, at);
             }
             wait_wakeup(delay);
         }

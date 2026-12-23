@@ -177,9 +177,9 @@ static void test_session_retry(void) {
     assert(!session_device(&retry, next, now + 1));
     assert(!retry.step && retry.registry_id == next);
     assert(session_retry_delay(&retry, true, now) == 1000);
-    assert(!session_stable(59999999999ULL, 8, 9));
-    assert(!session_stable(60000000000ULL, 8, 8));
-    assert(session_stable(60000000000ULL, 8, 9));
+    assert(!session_stable(&retry, 59999999999ULL, 8, 9));
+    assert(!session_stable(&retry, 60000000000ULL, 8, 8));
+    assert(session_stable(&retry, 60000000000ULL, 8, 9));
 
     uint64_t since = 0;
     assert(probe_decision(PROBE_OFF, 1, &since) == PROBE_PUBLISH);
@@ -193,10 +193,95 @@ static void test_session_retry(void) {
     assert(probe_decision(PROBE_INVALID, start + 10000000000ULL, &since) == PROBE_RETRY);
 }
 
+static void test_dhcp_window(void) {
+    const uint64_t second = 1000000000ULL;
+    const unsigned attempts[][4] = {
+        {0, 61, 69, 77}, // A new request arrives as the old window expires.
+        {0, 50, 65, 72}, // Keep the 50s sample when the 0s sample expires.
+        {0, 10, 11, 60}, // The reply grace period can cross the window edge.
+    };
+    g_running = g_session_active = g_link_ready = true;
+    for (size_t i = 0; i < sizeof(attempts) / sizeof(*attempts); i++) {
+        struct session_retry retry = {0};
+        struct dhcp_watch watch = {0};
+        g_rx_stats.packets = g_dhcp_batches = 0;
+        for (unsigned j = 0; j < 4; j++) {
+            g_dhcp_batches++;
+            assert(!retry_dhcp_stall(&retry, &watch, attempts[i][j] * second));
+        }
+        uint64_t deadline = (attempts[i][3] + 3) * second;
+        if (i == 1) g_dhcp_batches++; // A retry during grace must not move the deadline.
+        assert(!retry_dhcp_stall(&retry, &watch, deadline - 1));
+        assert(retry_dhcp_stall(&retry, &watch, deadline));
+    }
+    g_session_active = g_link_ready = false;
+}
+
+static void test_dhcp_stall(void) {
+    const uint64_t second = 1000000000ULL;
+    struct session_retry retry = {.registry_id = 7};
+    struct dhcp_watch watch = {0};
+    g_running = g_session_active = g_link_ready = true;
+    g_rx_stats.packets = g_dhcp_batches = 0;
+    // An idle wire and ordinary outbound traffic are not failures.
+    g_tx_stats.packets = 981;
+    assert(!retry_dhcp_stall(&retry, &watch, 0));
+    assert(!retry_dhcp_stall(&retry, &watch, 1800 * second));
+    // Model the repeated wake where the kernel timestamp stayed unchanged.
+    struct timeval previous = wake;
+    assert(!system_woke(&previous));
+    g_dhcp_batches = 5;
+    assert(!retry_dhcp_stall(&retry, &watch, 1801 * second) && watch.observations == 1);
+    g_dhcp_batches++;
+    assert(!retry_dhcp_stall(&retry, &watch, 1804 * second));
+    g_dhcp_batches++;
+    assert(!retry_dhcp_stall(&retry, &watch, 1807 * second));
+    assert(!retry_dhcp_stall(&retry, &watch, 1816 * second)); // No sustained retry yet.
+    assert(!system_woke(&previous));
+    g_dhcp_batches++;
+    assert(!retry_dhcp_stall(&retry, &watch, 1816 * second));
+    assert(!retry_dhcp_stall(&retry, &watch, 1819 * second - 1));
+    g_running = false;
+    assert(!retry_dhcp_stall(&retry, &watch, 1819 * second));
+    g_running = true;
+    assert(retry_dhcp_stall(&retry, &watch, 1819 * second));
+    assert(session_retry_delay(&retry, true, 1819 * second) == 1000);
+
+    // A missing DHCP server must not cause a second teardown on a new
+    // session, even after many more retries or another missed wake.
+    assert(!session_device(&retry, 7, 1820 * second));
+    watch = (struct dhcp_watch){.batches = g_dhcp_batches};
+    for (unsigned i = 0; i < 120; i++) {
+        if (i % 5 == 0) g_dhcp_batches++;
+        assert(!retry_dhcp_stall(&retry, &watch, (1820 + i) * second));
+    }
+    assert(!session_stable(&retry, 120 * second, 0, 0) && retry.dhcp_retried);
+    g_rx_stats.packets++;
+    assert(session_stable(&retry, 120 * second, 0, 1) && !retry.dhcp_retried);
+    assert(!retry_dhcp_stall(&retry, &watch, 1940 * second) && !watch.observations);
+
+    // A reply in the grace interval cancels all accumulated evidence.
+    for (unsigned i = 0; i < 3; i++) {
+        g_dhcp_batches++;
+        assert(!retry_dhcp_stall(&retry, &watch, (1941 + 8 * i) * second));
+    }
+    g_rx_stats.packets++;
+    assert(!retry_dhcp_stall(&retry, &watch, 1960 * second) && !watch.observations);
+    g_dhcp_batches++;
+    assert(!retry_dhcp_stall(&retry, &watch, 1961 * second));
+    assert(!retry_dhcp_stall(&retry, &watch, 2022 * second) && !watch.observations);
+    retry.dhcp_retried = true;
+    assert(!session_device(&retry, 0, 2023 * second) && retry.dhcp_retried);
+    assert(!session_device(&retry, 8, 2023 * second) && !retry.dhcp_retried);
+    g_session_active = g_link_ready = false;
+}
+
 int main(void) {
     test_open_retry();
     test_session_retry();
     test_publish();
+    test_dhcp_window();
+    test_dhcp_stall();
     int failures = 0;
     const int stop_signals[] = {SIGTERM, SIGINT, SIGHUP};
     for (int i = 0; i < 3; i++) {

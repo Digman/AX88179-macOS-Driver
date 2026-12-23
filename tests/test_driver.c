@@ -198,6 +198,76 @@ static void test_tx_batch(void) {
     g_session_active = g_link_ready = false;
 }
 
+static void test_dhcp_tx(void) {
+    // Ethernet, IPv4, UDP and a 300-byte DHCP payload with padding and a
+    // client option before the message type. The BPF record has no FCS.
+    uint8_t input[2048] = {0};
+    size_t n = append_bpf(input, 342, 0);
+    uint8_t *frame = input + sizeof(struct bpf_hdr), *ip = frame + 14;
+    memset(frame, 0xff, 6);
+    frame[12] = 8;
+    ip[0] = 0x45;
+    ip[2] = 1;
+    ip[3] = 72;
+    ip[9] = 17;
+    memset(ip + 16, 0xff, 4);
+    uint8_t *udp = ip + 20, *bootp = udp + 8;
+    udp[1] = 68;
+    udp[3] = 67;
+    udp[4] = 1;
+    udp[5] = 52;
+    bootp[0] = 1;
+    const uint8_t options[] = {99,130,83,99,0,55,2,1,3,53,1,1,255};
+    memcpy(bootp + 236, options, sizeof(options));
+    assert(dhcp_acquisition(frame, 342));
+    for (size_t i = 0; i < 342; i++) assert(!dhcp_acquisition(frame, i));
+    bootp[247] = 3;
+    assert(dhcp_acquisition(frame, 342));
+    struct { uint8_t *field; uint8_t value; } rejected[] = {
+        {frame, 0}, {frame + 12, 0x86}, {ip, 0x44}, {ip, 0x65}, {ip + 6, 0x20}, {ip + 7, 1},
+        {ip + 9, 6}, {ip + 12, 192}, {ip + 16, 192}, {udp + 1, 67}, {udp + 3, 68},
+        {udp + 5, 53}, {bootp, 2}, {bootp + 236, 0}, {bootp + 242, 255},
+        {bootp + 245, 255}, {bootp + 246, 0}, {bootp + 247, 8},
+    };
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(*rejected); i++) {
+        uint8_t saved = *rejected[i].field;
+        *rejected[i].field = rejected[i].value;
+        assert(!dhcp_acquisition(frame, 342));
+        *rejected[i].field = saved;
+    }
+    // Even when more bytes are available in the frame, a truncated option
+    // may not borrow its value from outside the IPv4/UDP payload.
+    ip[3] -= 53;
+    udp[5] -= 53;
+    assert(!dhcp_acquisition(frame, 342));
+    ip[3] += 53;
+    udp[5] += 53;
+
+    IOUSBInterfaceInterface550 table = {.WritePipeTO = capture_tx}, *iface = &table;
+    g_intf = &iface;
+    g_max_packet = 512;
+    g_session_active = g_link_ready = true;
+    struct tx_batch batch;
+    uint64_t before = g_dhcp_batches;
+    memcpy(input + n, input, n);
+    size_t size = 2 * n;
+    size += append_bpf(input + size, 504, 2); // Separate USB write.
+    calls = 0;
+    transmit_bpf_records(input, size, &batch);
+    assert(calls == 2 && g_dhcp_batches == before + 1);
+    assert(!memcmp(writes[0] + 8, frame, 342));
+    fail_write = true;
+    transmit_bpf_records(input, n, &batch);
+    assert(!g_session_active && g_dhcp_batches == before + 1);
+    fail_write = false;
+    g_session_active = true;
+    size = append_bpf(input, 64, 2);
+    transmit_bpf_records(input, size, &batch);
+    assert(calls == 4 && g_dhcp_batches == before + 1);
+    g_session_active = g_link_ready = false;
+    g_intf = NULL;
+}
+
 static void test_tx_short_frames(void) {
     IOUSBInterfaceInterface550 table = {.WritePipeTO = capture_tx}, *iface = &table;
     g_intf = &iface;
@@ -1206,6 +1276,7 @@ int main(void) {
     assert((uintptr_t)&g_rx_stats / 128 != (uintptr_t)&g_tx_stats / 128);
     test_link();
     test_tx_batch();
+    test_dhcp_tx();
     test_tx();
     test_tx_short_frames();
     test_tx_worker();

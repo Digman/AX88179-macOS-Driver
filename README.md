@@ -4,7 +4,7 @@
 
 基于 [osxdoc/Edimax_EU-4308_macos v0.1.2](https://github.com/osxdoc/Edimax_EU-4308_macos/tree/11a8ccf8852e8d051c88a96fb1b221c635b52a34)，沿用 [MIT 许可](LICENSE)。
 
-`0.1.16` 在持续接收故障时延长重试间隔，先检查 USB 接收通道，再恢复虚拟网卡配对。默认接收深度仍为 4。在 macOS 27.3 上实机试用 30 分钟，千兆全双工连接未中断，绑定 `feth0` 的 597 次网关抽测全部成功。期间未复现 USB 故障，退避和恢复流程仍需实机验证。详见源码仓库的 [分版本实测记录](https://github.com/Digman/AX88179-macOS-Driver/blob/main/RELEASE_NOTES.md)。
+候选版 `0.1.17` 处理唤醒后有线链路已连通、系统反复申请 IPv4 地址却一直收不到帧的情况。驱动会在满足条件时重建一次 USB 会话。默认接收深度仍为 4。该版本尚待实机验证，详见源码仓库的 [分版本记录](https://github.com/Digman/AX88179-macOS-Driver/blob/main/RELEASE_NOTES.md)。
 
 ## 设备范围
 
@@ -39,7 +39,7 @@ make package
 3. 在 ZIP 与校验文件所在目录执行下列命令。校验只验证文件一致性。包内可执行文件采用 Ad Hoc 签名，未经 Apple 公证。如被系统拦截，请先确认来源，可从已审查源码构建。保持 SIP 和系统安全设置开启。
 
 ```sh
-shasum -a 256 -c AX88179-macOS-Driver-0.1.16.zip.sha256
+shasum -a 256 -c AX88179-macOS-Driver-0.1.17.zip.sha256
 ```
 
 ## 使用与卸载
@@ -81,6 +81,18 @@ shasum -a 256 -c AX88179-macOS-Driver-0.1.16.zip.sha256
 - `[RX-RECOVERY] begin` 记录触发操作、错误码和本地时间。仅局部恢复的事件不增加 `USB-RX-fail`。
 - `discarded-usb-bytes` 只统计排空后已成功完成、尚未转发的旧 USB 缓冲区字节，包括 USB 帧头等开销。部分失败和取消请求的字节不计入，不能换算为丢帧数。
 - 默认配置下，`rearmed=4` 表示 4 个读取请求都已重新提交。`elapsed-us` 为从开始恢复到提交完成的耗时。核对后续 `[DELTA]` 的 `RX` 增量、链路和网关连通性，才能判断实际收包是否恢复。
+
+### 唤醒后无法获取 IPv4 地址
+
+如果有线链路已连接，但 `feth0` 只有自分配的地址，可查看 `ipconfig getsummary feth0` 中的 DHCP 状态和驱动日志中的 `[DELTA]`。日志里的 `RX` 表示成功转发到系统的帧数，`TX` 表示成功写入 USB 的帧数。
+
+从 `0.1.17` 起，即使内核唤醒时间戳没有更新，驱动也会在原有链路轮询中检查 DHCPv4 申请。只统计成功写入 USB 的无 VLAN 标签、源地址为 `0.0.0.0` 的广播 DISCOVER 和 REQUEST。同一次轮询期间的多个请求只算一次。驱动不主动发包，也不记录请求内容。
+
+在连续无接收的 60 秒滑动窗口内，至少 3 次轮询观察到申请，且首尾相隔至少 15 秒，驱动再等待 3 秒。期间只要有一帧成功转发到系统，就取消本次恢复。仍无接收时记录 `[RX-BACKOFF] cause=dhcp-no-rx`，解除虚拟接口配对并按下述退避和接收检查流程重建 USB 会话。这个过程会暂时中断有线连接。
+
+没有 DHCP 服务器的安静网络也可能满足条件。同一次 USB 枚举仅允许一次这样的重建，直到重新配对持续至少 60 秒且配对后已有成功转发的接收帧。正常空闲、普通发送、单独的丢弃标记都不会触发该检查。静态地址、仅 IPv6 或仍在收到其他帧的网络不在本次静默恢复的覆盖范围内。
+
+`[USB] RX queue` 中的 `bus=SuperSpeed` 和 `bus=HighSpeed` 分别表示芯片报告的 USB 3 和 USB 2 高速模式。可用 `system_profiler SPUSBHostDataType` 复核 AX88179 的 Link Speed。以太网的 `1000 Mbps full-duplex` 只表示网线一侧的协商结果。驱动不会强制改变 USB 速率。
 
 ### 连续接收故障与有线恢复
 
